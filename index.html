@@ -1056,8 +1056,8 @@
 
         <!-- Local Whisper Model Selector -->
         <select id="headerWhisperModelSelect" class="header-select" title="Select Local Whisper Model">
-          <option value="onnx-community/whisper-large-v3-turbo">Whisper Large v3 Turbo (Best • Hindi/JP/Songs)</option>
-          <option value="onnx-community/whisper-small">Whisper Small (Balanced • CPU/WASM)</option>
+          <option value="onnx-community/whisper-small">Whisper Small (Recommended • Real-time)</option>
+          <option value="onnx-community/whisper-large-v3-turbo">Whisper Large v3 Turbo (Most accurate • Heavy 1.5 GB)</option>
           <option value="onnx-community/whisper-base">Whisper Base (Fast • Light RAM)</option>
           <option value="onnx-community/whisper-tiny">Whisper Tiny (Ultra-Fast)</option>
         </select>
@@ -1317,18 +1317,25 @@
         <div>
           <label class="field-label" for="settingSensitivityPreset">Audio Sensitivity Preset</label>
           <select id="settingSensitivityPreset" class="field-select">
-            <option value="high">High (Calls &amp; Songs — 0.005)</option>
-            <option value="normal">Normal (Office Speech — 0.014)</option>
-            <option value="low">Low (Noisy Background — 0.025)</option>
+            <option value="high">High (Quiet calls — Call 0.004 / Mic 0.010)</option>
+            <option value="normal">Normal (Recommended — Call 0.006 / Mic 0.015)</option>
+            <option value="low">Low (Noisy room — Call 0.012 / Mic 0.025)</option>
             <option value="custom">Custom Slider</option>
           </select>
         </div>
         <div>
           <label class="field-label" for="settingVadSlider">
-            VAD Threshold: <span id="vadValLabel" style="font-family: var(--font-mono); color: var(--cyan-bright);">0.005</span>
+            Call Audio Threshold: <span id="vadValLabel" style="font-family: var(--font-mono); color: var(--cyan-bright);">0.006</span>
           </label>
-          <input id="settingVadSlider" type="range" min="0.002" max="0.040" step="0.001" value="0.005" style="width: 100%;" />
-          <p class="field-hint">Lower captures quiet voices &amp; continuous songs. Higher filters room noise.</p>
+          <input id="settingVadSlider" type="range" min="0.002" max="0.040" step="0.001" value="0.006" style="width: 100%;" />
+          <p class="field-hint">Lower captures quiet callers &amp; songs.</p>
+        </div>
+        <div>
+          <label class="field-label" for="settingMicVadSlider">
+            Mic Threshold: <span id="micVadValLabel" style="font-family: var(--font-mono); color: var(--emerald-bright);">0.015</span>
+          </label>
+          <input id="settingMicVadSlider" type="range" min="0.004" max="0.060" step="0.001" value="0.015" style="width: 100%;" />
+          <p class="field-hint">Raise this if room noise or speaker bleed shows up as "You". The gate also adapts to your background noise automatically.</p>
         </div>
         <div class="grid-2">
           <div>
@@ -1393,6 +1400,364 @@
   <!-- Toast Stack -->
   <div id="toastStack" class="toast-stack"></div>
 
+  <!--
+    AudioWorklet: captures audio OFF the main thread, mixes to mono, downsamples
+    to 16 kHz and posts ~100 ms frames. Replaces the deprecated ScriptProcessorNode.
+  -->
+  <script type="text/plain" id="pcmTapWorkletSrc">
+    class PcmTap16k extends AudioWorkletProcessor {
+      constructor() {
+        super();
+        this.ratio = sampleRate / 16000;
+        this.pos = 0;
+        this.acc = 0;
+        this.cnt = 0;
+        this.frameLen = 1600; // 100 ms @ 16 kHz
+        this.out = new Float32Array(this.frameLen);
+        this.n = 0;
+      }
+      process(inputs) {
+        const input = inputs[0];
+        if (!input || !input.length || !input[0]) return true;
+        const chs = input.length;
+        const len = input[0].length;
+        for (let i = 0; i < len; i++) {
+          let s = 0;
+          for (let c = 0; c < chs; c++) s += input[c][i];
+          this.acc += s / chs;
+          this.cnt++;
+          this.pos += 1;
+          if (this.pos >= this.ratio) {
+            this.pos -= this.ratio;
+            this.out[this.n++] = this.acc / this.cnt;
+            this.acc = 0;
+            this.cnt = 0;
+            if (this.n === this.frameLen) {
+              this.port.postMessage(this.out, [this.out.buffer]);
+              this.out = new Float32Array(this.frameLen);
+              this.n = 0;
+            }
+          }
+        }
+        return true;
+      }
+    }
+    registerProcessor('pcm-tap-16k', PcmTap16k);
+  </script>
+
+  <!--
+    Local Whisper Web Worker: ALL model loading + inference runs here, so the page
+    never freezes ("Page Unresponsive"). One encoder pass per chunk does language
+    detection + no-speech detection + transcription together.
+  -->
+  <script type="text/plain" id="whisperWorkerSrc">
+    const TF_URLS = [
+      'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.5.1/+esm',
+      'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3/+esm',
+    ];
+    let tf = null;
+    let processor = null;
+    let model = null;
+    let meta = null;
+    let loadedId = null;
+    let device = null;
+    let canCacheFlag = true;
+    let chain = Promise.resolve();
+
+    self.onmessage = (e) => {
+      const msg = e.data || {};
+      chain = chain.then(() => handle(msg)).catch((err) => {
+        self.postMessage({ type: 'error', id: msg.id, message: (err && err.message) || String(err) });
+      });
+    };
+
+    async function handle(msg) {
+      if (msg.type === 'load') {
+        canCacheFlag = !!msg.canCache;
+        await ensureModel(msg.modelId, false);
+        self.postMessage({ type: 'result', id: msg.id, device, modelId: loadedId });
+      } else if (msg.type === 'transcribe') {
+        const out = await transcribe(msg);
+        self.postMessage({ type: 'result', id: msg.id, ...out });
+      }
+    }
+
+    function status(text, backend) {
+      self.postMessage({ type: 'status', text, backend: backend || null });
+    }
+
+    async function importTf() {
+      if (tf) return;
+      let lastErr = null;
+      for (const url of TF_URLS) {
+        try { tf = await import(url); break; } catch (err) { lastErr = err; }
+      }
+      if (!tf) throw lastErr || new Error('Could not load Transformers.js');
+      const { env } = tf;
+      env.allowLocalModels = false;
+      env.useBrowserCache = canCacheFlag && typeof caches !== 'undefined';
+      const onnx = env.backends && env.backends.onnx;
+      if (onnx) {
+        try { onnx.logLevel = 'error'; } catch (_) {}
+        if (onnx.wasm) {
+          onnx.wasm.numThreads = self.crossOriginIsolated
+            ? Math.max(1, Math.min(4, (navigator.hardwareConcurrency || 2) - 1))
+            : 1;
+          onnx.wasm.proxy = false;
+        }
+      }
+    }
+
+    async function ensureModel(modelId, forceWasm) {
+      if (model && loadedId === modelId && !(forceWasm && device !== 'wasm')) return;
+      await importTf();
+      if (model) {
+        try { await model.dispose(); } catch (_) {}
+        model = null; processor = null; loadedId = null; meta = null;
+      }
+
+      let gpuOk = false;
+      let hasF16 = false;
+      if (!forceWasm && self.navigator && navigator.gpu) {
+        try {
+          const adapter = await navigator.gpu.requestAdapter();
+          if (adapter) { gpuOk = true; hasF16 = adapter.features.has('shader-f16'); }
+        } catch (_) {}
+      }
+
+      const progress = (info) => {
+        self.postMessage({
+          type: 'progress', status: info.status, file: info.file,
+          progress: info.progress, loaded: info.loaded, total: info.total,
+        });
+      };
+      const isTurbo = /large-v3-turbo/.test(modelId);
+
+      const load = async (dev) => {
+        const label = dev === 'webgpu' ? (hasF16 ? 'WebGPU FP16' : 'WebGPU') : 'WASM CPU';
+        status('Initializing ' + label + '…', label);
+        const proc = await tf.AutoProcessor.from_pretrained(modelId, { progress_callback: progress });
+        let dtype;
+        if (isTurbo) {
+          dtype = dev === 'webgpu'
+            ? { encoder_model: hasF16 ? 'fp16' : 'q4', decoder_model_merged: 'q4' }
+            : { encoder_model: 'q4', decoder_model_merged: 'q4' };
+        } else {
+          dtype = dev === 'webgpu'
+            ? { encoder_model: 'fp32', decoder_model_merged: 'q4' }
+            : 'q8';
+        }
+        const mdl = await tf.WhisperForConditionalGeneration.from_pretrained(modelId, {
+          device: dev, dtype, progress_callback: progress,
+        });
+        return { proc, mdl };
+      };
+
+      let res;
+      if (gpuOk) {
+        try {
+          res = await load('webgpu');
+          device = 'webgpu';
+        } catch (err) {
+          console.warn('WebGPU load failed, using WASM:', err);
+          self.postMessage({ type: 'notice', level: 'info', text: 'WebGPU unavailable — using WASM CPU backend (slower).' });
+          res = await load('wasm');
+          device = 'wasm';
+        }
+      } else {
+        res = await load('wasm');
+        device = 'wasm';
+      }
+
+      processor = res.proc;
+      model = res.mdl;
+      if (model.generation_config) model.generation_config.forced_decoder_ids = null;
+      if (model.config) model.config.forced_decoder_ids = null;
+      meta = buildMeta();
+      loadedId = modelId;
+
+      // Warm-up: the first WebGPU run compiles shaders. Do it now, not on the first real chunk.
+      status('Warming up model…', null);
+      try {
+        const feats = (await processor(new Float32Array(16000))).input_features;
+        await decode(feats, 'en', 'transcribe', 3, null, null);
+      } catch (_) {}
+    }
+
+    function buildMeta() {
+      const g = model.generation_config || {};
+      const tok = processor.tokenizer;
+      const idOf = (s) => {
+        try {
+          const added = tok.added_tokens_map && tok.added_tokens_map.get(s);
+          if (added && typeof added.id === 'number') return added.id;
+        } catch (_) {}
+        try {
+          const v = tok.model.convert_tokens_to_ids([s])[0];
+          if (typeof v === 'number' && v >= 0) return v;
+        } catch (_) {}
+        return -1;
+      };
+
+      const langToId = {};
+      const idToLang = {};
+      if (g.lang_to_id && typeof g.lang_to_id === 'object') {
+        for (const [k, v] of Object.entries(g.lang_to_id)) {
+          const m = k.match(/^<\|([a-z]{2,3}|haw|yue)\|>$/i);
+          const iso = (m ? m[1] : k).toLowerCase();
+          if (typeof v === 'number') { langToId[iso] = v; idToLang[v] = iso; }
+        }
+      }
+      if (Object.keys(idToLang).length < 10 && tok.added_tokens) {
+        for (const t of tok.added_tokens) {
+          const m = typeof t.content === 'string' && t.content.match(/^<\|([a-z]{2,3})\|>$/);
+          if (m) { langToId[m[1]] = t.id; idToLang[t.id] = m[1]; }
+        }
+      }
+      const taskToId = g.task_to_id || {};
+      const eos = Array.isArray(g.eos_token_id) ? g.eos_token_id[0] : g.eos_token_id;
+      const noSpeech = [idOf('<|nospeech|>'), idOf('<|nocaptions|>')].find((v) => v >= 0);
+      return {
+        sot: g.decoder_start_token_id ?? idOf('<|startoftranscript|>'),
+        eot: eos ?? idOf('<|endoftext|>'),
+        transcribe: taskToId.transcribe ?? idOf('<|transcribe|>'),
+        translate: taskToId.translate ?? idOf('<|translate|>'),
+        noTs: g.no_timestamps_token_id ?? idOf('<|notimestamps|>'),
+        noSpeech: noSpeech ?? -1,
+        langToId,
+        idToLang,
+        langIds: Object.keys(idToLang).map(Number),
+      };
+    }
+
+    function forceToken(data, id) {
+      const v = data[id];
+      data.fill(-Infinity);
+      data[id] = Number.isFinite(v) ? v : 0;
+    }
+
+    // Single generate() call: [SOT] -> language (detected or forced) -> task -> notimestamps -> text.
+    // Also measures Whisper's no-speech probability and the average log-probability of the
+    // text tokens, which are used to reject hallucinations ("Thank you.", "you", ...).
+    async function decode(features, lang, task, maxNewTokens, onText, langHint) {
+      const M = meta;
+      const forcedLangId = lang && M.langToId[lang] != null ? M.langToId[lang] : -1;
+      const hintId = langHint && M.langToId[langHint] != null ? M.langToId[langHint] : -1;
+      const taskId = task === 'translate' ? M.translate : M.transcribe;
+      const st = { lang: lang || 'en', langProb: 1, noSpeech: 0, sumLp: 0, nTok: 0 };
+
+      class Controller extends tf.LogitsProcessor {
+        _call(inputIds, logits) {
+          const len = inputIds[0].length;
+          const data = logits.data;
+          const V = logits.dims[logits.dims.length - 1];
+
+          if (len === 1) {
+            let mx = -Infinity;
+            for (let i = 0; i < V; i++) if (data[i] > mx) mx = data[i];
+            let s = 0;
+            for (let i = 0; i < V; i++) s += Math.exp(data[i] - mx);
+            if (M.noSpeech >= 0) st.noSpeech = Math.exp(data[M.noSpeech] - mx) / s;
+
+            let best = M.langIds[0];
+            let bl = -Infinity;
+            for (const t of M.langIds) if (data[t] > bl) { bl = data[t]; best = t; }
+            let ls = 0;
+            for (const t of M.langIds) ls += Math.exp(data[t] - bl);
+            const p = (t) => Math.exp(data[t] - bl) / ls;
+
+            let chosen = best;
+            if (forcedLangId >= 0) chosen = forcedLangId;
+            else if (hintId >= 0 && hintId !== best && p(hintId) > 0.12 && p(best) < 0.75) chosen = hintId;
+            st.lang = M.idToLang[chosen] || 'en';
+            st.langProb = forcedLangId >= 0 ? 1 : p(chosen);
+            forceToken(data, chosen);
+          } else if (len === 2) {
+            forceToken(data, taskId);
+          } else if (len === 3) {
+            forceToken(data, M.noTs);
+          } else {
+            // Text only: block timestamps / special tokens (everything after end-of-text)
+            if (M.eot >= 0 && M.eot + 1 < V) data.fill(-Infinity, M.eot + 1, V);
+            let mx = -Infinity;
+            for (let i = 0; i < V; i++) if (data[i] > mx) mx = data[i];
+            let s = 0;
+            for (let i = 0; i < V; i++) s += Math.exp(data[i] - mx);
+            st.sumLp += -Math.log(s); // log-prob of the greedy choice
+            st.nTok++;
+          }
+          return logits;
+        }
+      }
+
+      const lpList = new tf.LogitsProcessorList();
+      lpList.push(new Controller());
+
+      let streamer = null;
+      if (onText && tf.TextStreamer) {
+        let acc = '';
+        streamer = new tf.TextStreamer(processor.tokenizer, {
+          skip_prompt: true,
+          skip_special_tokens: true,
+          callback_function: (piece) => {
+            if (!piece) return;
+            acc += piece;
+            const t = acc.trim();
+            if (t) onText(t, st.lang);
+          },
+        });
+      }
+
+      const outputIds = await model.generate({
+        inputs: features,
+        decoder_input_ids: [M.sot],
+        logits_processor: lpList,
+        max_new_tokens: maxNewTokens + 3,
+        no_repeat_ngram_size: 4,
+        repetition_penalty: 1.05,
+        ...(streamer ? { streamer } : {}),
+      });
+      const text = (processor.batch_decode(outputIds, { skip_special_tokens: true })[0] || '').trim();
+      return {
+        text,
+        lang: st.lang,
+        langProb: st.langProb,
+        noSpeechProb: st.noSpeech,
+        avgLogprob: st.nTok ? st.sumLp / st.nTok : 0,
+      };
+    }
+
+    async function transcribe(msg) {
+      const t0 = performance.now();
+      if (!model) throw new Error('Model not loaded');
+      let feats = (await processor(msg.audio)).input_features;
+      const onText = msg.stream
+        ? (t, lang) => self.postMessage({ type: 'token', id: msg.id, text: t, lang })
+        : null;
+
+      let r;
+      try {
+        r = await decode(feats, msg.language, msg.task, msg.maxNewTokens, onText, msg.langHint);
+      } catch (err) {
+        if (device !== 'webgpu') throw err;
+        console.warn('WebGPU inference failed, reloading on WASM:', err);
+        self.postMessage({ type: 'notice', level: 'warning', text: 'WebGPU inference failed — switching to WASM CPU…' });
+        await ensureModel(loadedId, true);
+        feats = (await processor(msg.audio)).input_features;
+        r = await decode(feats, msg.language, msg.task, msg.maxNewTokens, onText, msg.langHint);
+      }
+
+      let translation = '';
+      if (msg.alsoTranslate && r.text && r.lang !== 'en') {
+        try {
+          const t = await decode(feats, r.lang, 'translate', msg.maxNewTokens, null, null);
+          if (t.text && t.text.toLowerCase() !== r.text.toLowerCase()) translation = t.text;
+        } catch (_) {}
+      }
+
+      return { ...r, translation, ms: Math.round(performance.now() - t0), device };
+    }
+  </script>
   <script>
     (() => {
       'use strict';
@@ -1406,14 +1771,27 @@
 
       const TARGET_SR = 16000;
       const PRE_ROLL_SAMPLES = Math.round(TARGET_SR * 0.35);       // 0.35s pre-roll
-      const TAIL_OVERLAP_SAMPLES = Math.round(TARGET_SR * 0.75);   // 0.75s overlap for songs/lectures
-      const MIN_SPEECH_SAMPLES = Math.round(TARGET_SR * 1.15);     // 1.15s min utterance
-      const SILENCE_END_SAMPLES = Math.round(TARGET_SR * 0.85);    // 0.85s pause ends utterance
+      const SILENCE_END_SAMPLES = Math.round(TARGET_SR * 0.7);     // 0.7s pause ends utterance
+      const MIN_SEGMENT_SAMPLES = Math.round(TARGET_SR * 0.6);     // never send < 0.6s of audio
+      const MIN_VOICED_SEC_MIC = 0.45;                             // mic: need ≥0.45s of real voice
+      const MIN_VOICED_SEC_CALL = 0.35;                            // call: need ≥0.35s of real voice
+      const DEFAULT_CALL_VAD = 0.006;
+      const DEFAULT_MIC_VAD = 0.015;
       const INTERIM_MIN_NEW_SAMPLES = Math.round(TARGET_SR * 1.6); // 1.6s new speech triggers rolling preview
       const INTERIM_COOLDOWN_MS = 1800;                            // ~1.8s rolling live cadence
-      const INTERIM_WINDOW_SAMPLES = Math.round(TARGET_SR * 5.5);  // Last 5.5s window for fast interim
-      const MAX_QUEUE_SIZE = 6;
+      const INTERIM_WINDOW_SAMPLES = Math.round(TARGET_SR * 6);    // Last 6s window for fast interim
+      const INTERIM_MAX_INFER_MS = 900;                            // previews only on fast hardware
+      const MAX_MERGED_SEC = 28;                                   // Whisper window is 30s
+      const MERGE_GAP_SAMPLES = Math.round(TARGET_SR * 0.25);
+      const MAX_BACKLOG_SEC = 90;
+      const SETTINGS_VERSION = 5;
+      const DEFAULT_WHISPER_MODEL = 'onnx-community/whisper-small';
       const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash-preview-09-2025';
+      const VAD_PRESETS = {
+        high: { call: 0.004, mic: 0.010 },
+        normal: { call: DEFAULT_CALL_VAD, mic: DEFAULT_MIC_VAD },
+        low: { call: 0.012, mic: 0.025 },
+      };
 
       const BROWSER_LANG_MAP = {
         auto: 'en-IN', hi: 'hi-IN', ja: 'ja-JP', en: 'en-US', ta: 'ta-IN',
@@ -1428,20 +1806,32 @@
         /^(thank you for watching\.?|thanks for watching!?|thanks for listening\.?|subtitles by.*|amara\.org|mbc 뉴스|시청해주셔서 감사합니다)$/i,
         /^(ご視聴ありがとうございました|チャンネル登録お願いします)[。！!.]*$/,
         /^[\s.,!?;:\-–—…]+$/,
+        // Pure sound descriptions: *outro music*, [Music], (applause), ♪ ♪
+        /^[\s♪♫]*[\[\(\*][^\]\)\*]{0,40}[\]\)\*][\s.♪♫]*$/,
+        /^[\s♪♫.]+$/,
+        /^(please )?(like and )?subscribe.*$/i,
+        /^(transcribed|subtitles?|captions?) by\b.*$/i,
       ];
+
+      // Whole-output fillers that are almost always hallucinations -> always dropped
+      const FILLER_ALWAYS_DROP_RE = /^(you|so|oh|uh+|um+|hmm+|mm+|ah+|huh|the|i|and)[\s.!?,…。、]*$/i;
+      // Short phrases Whisper invents on noise/music -> kept only with strong speech evidence
+      const FILLER_SUSPECT_RE = /^(thank you( (very|so) much)?( for watching)?|thanks( a lot)?|okay|ok|bye( bye)?|bye-bye|yeah|yes|no|oh no|wow|music)[\s.!?,…。、]*$/i;
 
       // =====================================================================
       // STATE
       // =====================================================================
       let settings = {
         engine: 'whisper',
-        whisperModel: 'onnx-community/whisper-large-v3-turbo',
+        settingsVersion: SETTINGS_VERSION,
+        whisperModel: DEFAULT_WHISPER_MODEL,
         whisperModelUserChosen: false,
         browserRoute: 'auto',
         language: 'auto',
         outputMode: 'orig_only',
         maxChunkSec: 8,
-        vadThreshold: 0.005,
+        vadThreshold: DEFAULT_CALL_VAD,   // Call / tab audio gate
+        micVadThreshold: DEFAULT_MIC_VAD, // Microphone gate (higher: room noise, breathing, bleed)
         geminiModel: DEFAULT_GEMINI_MODEL,
         geminiApiKey: '',
         groqApiKey: '',
@@ -1471,10 +1861,16 @@
           ctx: null,
           source: null,
           processor: null,
+          sink: null,
           rms: 0,
+          noiseFloor: 0.002,
+          curThreshold: 0,
+          lastCaption: null,
           inSpeech: false,
           preRoll: new Float32Array(0),
           speechBuf: [],
+          frameRms: [],
+          frameVoiced: [],
           speechSamples: 0,
           silenceSamples: 0,
           speechStartTime: null,
@@ -1485,18 +1881,13 @@
         };
       }
 
-      // Local Whisper AI state
-      let tfModule = null;
-      let whisperProcessor = null;
-      let whisperModel = null;
-      let whisperTokenMeta = null;
+      // Local Whisper AI state (the model itself lives in a Web Worker)
       let whisperLoadedModelId = null;
       let whisperActiveDevice = 'webgpu';
 
-      // Inference queue & rolling interim lock
+      // Inference queue
       let inferenceQueue = [];
       let inferenceBusy = false;
-      let interimBusy = false;
 
       // Browser Speech state
       let speechRecs = [];
@@ -1593,6 +1984,8 @@
         settingSensitivityPreset: document.getElementById('settingSensitivityPreset'),
         settingVadSlider: document.getElementById('settingVadSlider'),
         vadValLabel: document.getElementById('vadValLabel'),
+        settingMicVadSlider: document.getElementById('settingMicVadSlider'),
+        micVadValLabel: document.getElementById('micVadValLabel'),
         settingUserLabel: document.getElementById('settingUserLabel'),
         settingRemoteLabel: document.getElementById('settingRemoteLabel'),
         settingGeminiModel: document.getElementById('settingGeminiModel'),
@@ -1857,7 +2250,7 @@
           return;
         }
         const level = Math.min(1, rms / 0.08);
-        if (rms >= settings.vadThreshold) {
+        if (rms >= (channels[channelKey].curThreshold || channelBaseThreshold(channelKey))) {
           const scale = (1 + level * 0.55).toFixed(2);
           const glow = Math.round(4 + level * 10);
           const color = channelKey === 'remote' ? 'rgba(34, 211, 238, 0.85)' : 'rgba(52, 211, 153, 0.85)';
@@ -1881,7 +2274,8 @@
           return db;
         };
         const qCount = inferenceQueue.length + (inferenceBusy ? 1 : 0);
-        dom.telemetryBadge.textContent = `Call: ${fmtCh(channels.remote)} • Mic: ${fmtCh(channels.mic)} • Q: ${qCount}`;
+        const speed = (settings.engine === 'whisper' && lastInferMs !== null) ? ` • ${(lastInferMs / 1000).toFixed(1)}s/chunk` : '';
+        dom.telemetryBadge.textContent = `Call: ${fmtCh(channels.remote)} • Mic: ${fmtCh(channels.mic)} • Q: ${qCount}${speed}`;
       }
 
       // =====================================================================
@@ -1902,7 +2296,18 @@
       function loadFromStorage() {
         try {
           const savedSettings = localStorage.getItem(STORAGE_SETTINGS_KEY);
-          if (savedSettings) settings = { ...settings, ...JSON.parse(savedSettings) };
+          if (savedSettings) {
+            const saved = JSON.parse(savedSettings) || {};
+            if ((saved.settingsVersion || 0) < SETTINGS_VERSION) {
+              // v5 migration: old single 0.005 gate caused constant "Thank you." hallucinations
+              if (!saved.vadThreshold || saved.vadThreshold <= 0.005) saved.vadThreshold = DEFAULT_CALL_VAD;
+              saved.micVadThreshold = DEFAULT_MIC_VAD;
+              // Old auto-picked default (large-v3-turbo) was too heavy for real-time
+              if (!saved.whisperModelUserChosen) saved.whisperModel = DEFAULT_WHISPER_MODEL;
+              saved.settingsVersion = SETTINGS_VERSION;
+            }
+            settings = { ...settings, ...saved };
+          }
         } catch (_) {}
 
         try {
@@ -2211,30 +2616,78 @@
       function resetChannelVad(ch) {
         ch.inSpeech = false;
         ch.speechBuf = [];
+        ch.frameRms = [];
+        ch.frameVoiced = [];
         ch.speechSamples = 0;
         ch.silenceSamples = 0;
         ch.speechStartTime = null;
         ch.lastInterimSamples = 0;
       }
 
-      function setupChannelPipeline(channelKey, stream) {
+      // Separate base thresholds: the mic needs a much higher gate than call audio,
+      // otherwise breathing / room noise / speaker bleed gets sent to Whisper.
+      function channelBaseThreshold(channelKey) {
+        return channelKey === 'mic'
+          ? (Number(settings.micVadThreshold) || DEFAULT_MIC_VAD)
+          : (Number(settings.vadThreshold) || DEFAULT_CALL_VAD);
+      }
+
+      // Adaptive gate: the base threshold, or a multiple of the measured noise floor.
+      function channelThreshold(channelKey) {
+        const ch = channels[channelKey];
+        const mult = channelKey === 'mic' ? 3.0 : 1.8;
+        return Math.max(channelBaseThreshold(channelKey), ch.noiseFloor * mult);
+      }
+
+      let pcmWorkletUrl = null;
+      function getPcmWorkletUrl() {
+        if (!pcmWorkletUrl) {
+          const src = document.getElementById('pcmTapWorkletSrc').textContent;
+          pcmWorkletUrl = URL.createObjectURL(new Blob([src], { type: 'application/javascript' }));
+        }
+        return pcmWorkletUrl;
+      }
+
+      async function setupChannelPipeline(channelKey, stream) {
         const ch = channels[channelKey];
         teardownChannel(channelKey, false);
         ch.stream = stream;
+        ch.noiseFloor = channelBaseThreshold(channelKey) / 3;
 
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
-        ch.ctx = new AudioCtx();
-        ch.source = ch.ctx.createMediaStreamSource(stream);
-        ch.processor = ch.ctx.createScriptProcessor(4096, 1, 1);
+        const ctx = new AudioCtx();
+        ch.ctx = ctx;
+        ch.source = ctx.createMediaStreamSource(stream);
+        // Silent sink keeps the graph running without playing captured audio back.
+        ch.sink = ctx.createGain();
+        ch.sink.gain.value = 0;
+        ch.sink.connect(ctx.destination);
 
-        ch.processor.onaudioprocess = (e) => {
-          const input = e.inputBuffer.getChannelData(0);
-          const pcm16k = downsampleBuffer(input, ch.ctx.sampleRate, TARGET_SR);
-          processPcmFrame(channelKey, pcm16k);
-        };
-
-        ch.source.connect(ch.processor);
-        ch.processor.connect(ch.ctx.destination);
+        let node = null;
+        if (ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
+          try {
+            await ctx.audioWorklet.addModule(getPcmWorkletUrl());
+            if (ch.ctx !== ctx) return; // torn down while the worklet was loading
+            node = new AudioWorkletNode(ctx, 'pcm-tap-16k', {
+              numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1],
+            });
+            node.port.onmessage = (e) => processPcmFrame(channelKey, e.data);
+          } catch (err) {
+            console.warn('AudioWorklet unavailable, using ScriptProcessor fallback:', err);
+            node = null;
+          }
+        }
+        if (ch.ctx !== ctx) return;
+        if (!node) {
+          node = ctx.createScriptProcessor(4096, 1, 1);
+          node.onaudioprocess = (e) => {
+            processPcmFrame(channelKey, downsampleBuffer(e.inputBuffer.getChannelData(0), ctx.sampleRate, TARGET_SR));
+          };
+        }
+        ch.processor = node;
+        ch.source.connect(node);
+        node.connect(ch.sink);
+        if (ctx.state === 'suspended') { try { await ctx.resume(); } catch (_) {} }
 
         const audioTrack = stream.getAudioTracks()[0];
         if (audioTrack) {
@@ -2257,7 +2710,13 @@
 
       function teardownChannel(channelKey, stopTracks = true) {
         const ch = channels[channelKey];
-        if (ch.processor) { try { ch.processor.disconnect(); } catch (_) {} ch.processor = null; }
+        if (ch.processor) {
+          try { if (ch.processor.port) ch.processor.port.onmessage = null; } catch (_) {}
+          try { ch.processor.onaudioprocess = null; } catch (_) {}
+          try { ch.processor.disconnect(); } catch (_) {}
+          ch.processor = null;
+        }
+        if (ch.sink) { try { ch.sink.disconnect(); } catch (_) {} ch.sink = null; }
         if (ch.source) { try { ch.source.disconnect(); } catch (_) {} ch.source = null; }
         if (ch.ctx) { try { ch.ctx.close(); } catch (_) {} ch.ctx = null; }
         if (stopTracks && ch.stream) {
@@ -2300,7 +2759,7 @@
           }
           // Stop video track immediately so we only consume audio
           stream.getVideoTracks().forEach((t) => t.stop());
-          setupChannelPipeline('remote', stream);
+          await setupChannelPipeline('remote', stream);
           showToast('Call Audio connected!', 'success');
         } catch (err) {
           if (err.name !== 'NotAllowedError') showToast('Call Audio error: ' + err.message, 'error');
@@ -2316,7 +2775,7 @@
           const stream = await navigator.mediaDevices.getUserMedia({
             audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
           });
-          setupChannelPipeline('mic', stream);
+          await setupChannelPipeline('mic', stream);
           showToast('Microphone connected!', 'success');
         } catch (err) {
           showToast('Mic error: ' + err.message, 'error');
@@ -2324,26 +2783,34 @@
       }
 
       // =====================================================================
-      // PCM VAD + FAST ROLLING LIVE INTERIM TRIGGER
+      // ADAPTIVE VAD + SEGMENTING (main thread only does cheap bookkeeping)
       // =====================================================================
+      let lastTelemetryAt = 0;
+
       function processPcmFrame(channelKey, pcm16k) {
         const ch = channels[channelKey];
+        if (!ch.stream || !pcm16k || !pcm16k.length) return;
+
         let sum = 0;
         for (let i = 0; i < pcm16k.length; i++) sum += pcm16k[i] * pcm16k[i];
         const rms = Math.sqrt(sum / pcm16k.length);
         ch.rms = rms;
 
-        // Update VU meter & audio-reactive dot
+        const thr = channelThreshold(channelKey);
+        ch.curThreshold = thr;
+        const isSpeech = rms >= thr;
+        // Learn the background noise floor only from non-speech frames,
+        // so continuous music on the call channel does not raise the gate.
+        if (!isSpeech) ch.noiseFloor = Math.max(0.0005, ch.noiseFloor * 0.97 + rms * 0.03);
+
         const vuPct = Math.min(100, Math.round((rms / 0.12) * 100));
         if (channelKey === 'remote') dom.callVuFill.style.width = `${vuPct}%`;
         else dom.micVuFill.style.width = `${vuPct}%`;
         updateAudioReactiveDot(channelKey, rms);
-        updateTelemetryBadge();
+        const now = Date.now();
+        if (now - lastTelemetryAt > 250) { lastTelemetryAt = now; updateTelemetryBadge(); }
 
         if (!isTranscribing || settings.engine === 'browser') return;
-
-        const isSpeech = rms >= settings.vadThreshold;
-        const maxSamples = settings.maxChunkSec * TARGET_SR;
 
         if (!ch.inSpeech) {
           const combined = concatFloat32([ch.preRoll, pcm16k]);
@@ -2352,408 +2819,453 @@
             : combined;
 
           if (isSpeech) {
+            const pre = ch.preRoll.slice(0, Math.max(0, ch.preRoll.length - pcm16k.length));
             ch.inSpeech = true;
-            ch.speechStartTime = new Date();
-            ch.speechBuf = [ch.preRoll, pcm16k];
-            ch.speechSamples = ch.preRoll.length + pcm16k.length;
+            ch.speechStartTime = new Date(now - Math.round((pre.length / TARGET_SR) * 1000));
+            ch.speechBuf = [pre, pcm16k];
+            ch.frameRms = [0, rms];
+            ch.frameVoiced = [false, true];
+            ch.speechSamples = pre.length + pcm16k.length;
             ch.silenceSamples = 0;
             ch.lastInterimSamples = 0;
-            ch.lastInterimTime = Date.now();
+            ch.lastInterimTime = now;
+            ch.preRoll = new Float32Array(0);
           }
+          return;
+        }
+
+        ch.speechBuf.push(pcm16k);
+        ch.frameRms.push(rms);
+        ch.frameVoiced.push(isSpeech);
+        ch.speechSamples += pcm16k.length;
+        if (isSpeech) ch.silenceSamples = 0;
+        else ch.silenceSamples += pcm16k.length;
+
+        const maxSamples = settings.maxChunkSec * TARGET_SR;
+        if (ch.silenceSamples >= SILENCE_END_SAMPLES) {
+          finalizeSegment(channelKey, false);
+        } else if (ch.speechSamples >= maxSamples) {
+          finalizeSegment(channelKey, true);
         } else {
-          ch.speechBuf.push(pcm16k);
-          ch.speechSamples += pcm16k.length;
-          if (isSpeech) ch.silenceSamples = 0;
-          else ch.silenceSamples += pcm16k.length;
+          maybeRunInterim(channelKey);
+        }
+      }
 
-          const naturalEnd = ch.speechSamples >= MIN_SPEECH_SAMPLES && ch.silenceSamples >= SILENCE_END_SAMPLES;
-          const hitMax = ch.speechSamples >= maxSamples;
+      /**
+       * Close the current segment and queue it for transcription.
+       * splitAtQuietPoint: used for long continuous audio (songs / monologues) — cut at the
+       * quietest frame of the last ~1.5 s instead of mid-word, and keep the remainder.
+       */
+      function finalizeSegment(channelKey, splitAtQuietPoint) {
+        const ch = channels[channelKey];
+        let frames = ch.speechBuf;
+        let rmsList = ch.frameRms;
+        let voicedList = ch.frameVoiced;
+        let keep = null;
 
-          if (naturalEnd || hitMax) {
-            const fullAudio = concatFloat32(ch.speechBuf);
-            const startTime = ch.speechStartTime || new Date();
-
-            if (hitMax) {
-              const tail = fullAudio.slice(Math.max(0, fullAudio.length - TAIL_OVERLAP_SAMPLES));
-              ch.speechBuf = [tail];
-              ch.speechSamples = tail.length;
-              ch.silenceSamples = 0;
-              ch.speechStartTime = new Date();
-              ch.lastInterimSamples = tail.length;
-              ch.lastInterimTime = Date.now();
-            } else {
-              resetChannelVad(ch);
-            }
-
-            enqueueAudioChunk(fullAudio, channelKey, startTime);
-          } else if (
-            settings.engine === 'whisper' &&
-            whisperModel &&
-            !inferenceBusy &&
-            inferenceQueue.length === 0 &&
-            !interimBusy &&
-            (ch.speechSamples - ch.lastInterimSamples) >= INTERIM_MIN_NEW_SAMPLES &&
-            (Date.now() - ch.lastInterimTime) >= INTERIM_COOLDOWN_MS
-          ) {
-            // Trigger lightweight rolling live interim preview (never blocks final chunks)
-            ch.lastInterimSamples = ch.speechSamples;
-            ch.lastInterimTime = Date.now();
-            const full = concatFloat32(ch.speechBuf);
-            const windowSlice = full.length > INTERIM_WINDOW_SAMPLES
-              ? full.slice(full.length - INTERIM_WINDOW_SAMPLES)
-              : full;
-            runInterimWhisperPreview(windowSlice, channelKey);
+        if (splitAtQuietPoint && frames.length > 8) {
+          const lookback = Math.min(frames.length - 4, 15);
+          let cut = frames.length;
+          let minR = Infinity;
+          for (let i = frames.length - lookback; i < frames.length; i++) {
+            if (rmsList[i] < minR) { minR = rmsList[i]; cut = i + 1; }
           }
+          keep = {
+            frames: frames.slice(cut), rms: rmsList.slice(cut), voiced: voicedList.slice(cut),
+          };
+          frames = frames.slice(0, cut);
+          rmsList = rmsList.slice(0, cut);
+          voicedList = voicedList.slice(0, cut);
+        } else if (!splitAtQuietPoint) {
+          // Trim trailing silence, keeping ~0.3 s of tail
+          let trailing = 0;
+          for (let i = voicedList.length - 1; i >= 0 && !voicedList[i]; i--) trailing++;
+          const drop = Math.max(0, trailing - 3);
+          if (drop > 0) {
+            frames = frames.slice(0, frames.length - drop);
+            rmsList = rmsList.slice(0, rmsList.length - drop);
+            voicedList = voicedList.slice(0, voicedList.length - drop);
+          }
+        }
+
+        let voicedSamples = 0;
+        let voicedRmsSum = 0;
+        let voicedFrames = 0;
+        for (let i = 0; i < frames.length; i++) {
+          if (voicedList[i]) {
+            voicedSamples += frames[i].length;
+            voicedRmsSum += rmsList[i];
+            voicedFrames++;
+          }
+        }
+        const audio = concatFloat32(frames);
+        const startTime = ch.speechStartTime || new Date();
+
+        if (keep) {
+          const keptSamples = keep.frames.reduce((a, f) => a + f.length, 0);
+          ch.speechBuf = keep.frames;
+          ch.frameRms = keep.rms;
+          ch.frameVoiced = keep.voiced;
+          ch.speechSamples = keptSamples;
+          ch.silenceSamples = 0;
+          ch.speechStartTime = new Date(Date.now() - Math.round((keptSamples / TARGET_SR) * 1000));
+          ch.lastInterimSamples = 0;
+          ch.lastInterimTime = Date.now();
+        } else {
+          resetChannelVad(ch);
+        }
+
+        const voicedSec = voicedSamples / TARGET_SR;
+        const minVoiced = channelKey === 'mic' ? MIN_VOICED_SEC_MIC : MIN_VOICED_SEC_CALL;
+        // Blips (a cough, a click, a breath) never reach the model -> no "Thank you." / "you".
+        if (voicedSec < minVoiced || audio.length < MIN_SEGMENT_SAMPLES) return;
+
+        enqueueAudioChunk({
+          pcm: audio,
+          channelKey,
+          timestampDate: startTime,
+          voicedSec,
+          meanRms: voicedFrames ? voicedRmsSum / voicedFrames : 0,
+        });
+      }
+
+      // Flush whatever is buffered (used when the user presses Stop mid-sentence)
+      function flushPendingSpeech() {
+        for (const key of ['remote', 'mic']) {
+          const ch = channels[key];
+          if (ch.inSpeech && ch.speechBuf.length) finalizeSegment(key, false);
         }
       }
 
       // =====================================================================
-      // ENGINE 1: LOCAL WHISPER AI (TRANSFORMERS.JS v3 + TEXTSTREAMER)
+      // ENGINE 1: LOCAL WHISPER AI (runs in a dedicated Web Worker)
       // =====================================================================
-      function buildWhisperTokenMetadata(model, processor) {
-        const genCfg = model.generation_config || {};
-        const tok = processor.tokenizer;
-        const safeId = (tokenStr) => {
-          try {
-            const id = tok.convert_tokens_to_ids(tokenStr);
-            if (typeof id === 'number' && !Number.isNaN(id) && id >= 0) return id;
-          } catch (_) {}
-          return -1;
+      let whisperWorker = null;
+      let whisperReady = false;
+      let whisperLoadPromise = null;
+      let whisperLoadingModelId = null;
+      let workerReqSeq = 0;
+      const workerPending = new Map(); // id -> { resolve, reject, channelKey, interim }
+      let avgInferMs = null;           // moving average of real inference time
+      let lastInferMs = null;
+
+      function getWhisperWorker() {
+        if (whisperWorker) return whisperWorker;
+        const src = document.getElementById('whisperWorkerSrc').textContent;
+        const url = URL.createObjectURL(new Blob([src], { type: 'application/javascript' }));
+        whisperWorker = new Worker(url, { type: 'module' });
+        whisperWorker.onmessage = onWorkerMessage;
+        whisperWorker.onerror = (e) => {
+          console.error('Whisper worker error:', e);
+          showToast('Local Whisper worker crashed: ' + (e.message || 'unknown error'), 'error', 5000);
+          resetWhisperWorker(new Error(e.message || 'Whisper worker crashed'));
         };
-
-        const sotId = genCfg.decoder_start_token_id ?? safeId('<|startoftranscript|>');
-        const langToId = {};
-        const idToLang = {};
-
-        if (genCfg.lang_to_id && typeof genCfg.lang_to_id === 'object') {
-          for (const [k, v] of Object.entries(genCfg.lang_to_id)) {
-            const m = k.match(/^<\|([a-z]{2,3})\|>$/i);
-            const iso = (m ? m[1] : k).toLowerCase();
-            if (typeof v === 'number') { langToId[iso] = v; idToLang[v] = iso; }
-          }
-        }
-
-        if (Object.keys(idToLang).length < 10) {
-          const specialLists = [
-            tok.additional_special_tokens,
-            tok.all_special_tokens,
-            tok.added_tokens_decoder ? Array.from(tok.added_tokens_decoder.values()).map((t) => t.content) : null,
-          ].filter(Boolean);
-
-          for (const list of specialLists) {
-            for (const tokenStr of list) {
-              if (typeof tokenStr !== 'string') continue;
-              const m = tokenStr.match(/^<\|([a-z]{2,3})\|>$/);
-              if (!m) continue;
-              const iso = m[1].toLowerCase();
-              const id = safeId(tokenStr);
-              if (id >= 0) { langToId[iso] = id; idToLang[id] = iso; }
-            }
-          }
-        }
-
-        return {
-          sotId,
-          langToId,
-          idToLang,
-          langTokenIds: Object.keys(idToLang).map((k) => Number(k)),
-        };
+        return whisperWorker;
       }
 
-      async function loadLocalWhisperModel(forceWasm = false) {
-        const modelId = settings.whisperModel || 'onnx-community/whisper-large-v3-turbo';
-        if (!forceWasm && whisperModel && whisperProcessor && whisperLoadedModelId === modelId) return;
+      function resetWhisperWorker(reason) {
+        if (whisperWorker) { try { whisperWorker.terminate(); } catch (_) {} }
+        whisperWorker = null;
+        whisperReady = false;
+        whisperLoadedModelId = null;
+        whisperLoadPromise = null;
+        whisperLoadingModelId = null;
+        for (const p of workerPending.values()) p.reject(reason || new Error('Whisper worker reset'));
+        workerPending.clear();
+        dom.whisperProgressBox.classList.add('hidden');
+      }
 
-        dom.whisperProgressBox.classList.remove('hidden');
-        dom.whisperProgressTitle.textContent = `Loading ${modelId} (cached in browser after first download)...`;
-        dom.whisperProgressPct.textContent = '0%';
-        dom.whisperProgressFill.style.width = '0%';
-        dom.whisperProgressFile.textContent = 'Importing Transformers.js v3...';
+      function workerRequest(msg, extra = {}, transfer = []) {
+        const id = ++workerReqSeq;
+        return new Promise((resolve, reject) => {
+          workerPending.set(id, { resolve, reject, ...extra });
+          getWhisperWorker().postMessage({ ...msg, id }, transfer);
+        });
+      }
 
-        if (!tfModule) {
-          try {
-            tfModule = await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.5.1/+esm');
-          } catch (_) {
-            tfModule = await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3/+esm');
-          }
-          const { env } = tfModule;
-          env.allowLocalModels = false;
-          const canCache = (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1') && typeof caches !== 'undefined';
-          env.useBrowserCache = canCache;
-          if (!self.crossOriginIsolated && env.backends?.onnx?.wasm) {
-            env.backends.onnx.wasm.numThreads = 1;
-            env.backends.onnx.wasm.proxy = false;
-          }
-        }
-
-        const { AutoProcessor, WhisperForConditionalGeneration } = tfModule;
-
-        let tryWebGpu = false;
-        let hasShaderF16 = false;
-        if (!forceWasm && navigator.gpu) {
-          try {
-            const adapter = await navigator.gpu.requestAdapter();
-            if (adapter) {
-              tryWebGpu = true;
-              hasShaderF16 = adapter.features && adapter.features.has('shader-f16');
-            }
-          } catch (_) {}
-        }
-
-        const progressCb = (info) => {
-          if (info.status === 'progress' && typeof info.progress === 'number') {
-            const pct = Math.round(info.progress);
+      function onWorkerMessage(e) {
+        const m = e.data || {};
+        if (m.type === 'progress') {
+          if (m.status === 'progress' && typeof m.progress === 'number') {
+            const pct = Math.round(m.progress);
             dom.whisperProgressPct.textContent = `${pct}%`;
             dom.whisperProgressFill.style.width = `${pct}%`;
-            const mbInfo = (info.loaded && info.total)
-              ? ` (${(info.loaded / 1048576).toFixed(1)} / ${(info.total / 1048576).toFixed(1)} MB)`
+            const mbInfo = (m.loaded && m.total)
+              ? ` (${(m.loaded / 1048576).toFixed(1)} / ${(m.total / 1048576).toFixed(1)} MB)`
               : '';
-            if (info.file) dom.whisperProgressFile.textContent = `Downloading: ${info.file}${mbInfo}`;
-          } else if (info.status === 'ready') {
+            if (m.file) dom.whisperProgressFile.textContent = `Downloading: ${m.file}${mbInfo}`;
+          } else if (m.status === 'ready') {
             dom.whisperProgressPct.textContent = '100%';
             dom.whisperProgressFill.style.width = '100%';
           }
-        };
-
-        const isLargeTurbo = modelId.includes('whisper-large-v3-turbo');
-
-        const loadWithDevice = async (device) => {
-          dom.whisperBackendPill.textContent = device === 'webgpu'
-            ? (hasShaderF16 ? 'WebGPU FP16' : 'WebGPU Q4')
-            : 'WASM CPU';
-          dom.whisperProgressFile.textContent = `Initializing ${dom.whisperBackendPill.textContent}...`;
-          const proc = await AutoProcessor.from_pretrained(modelId, { progress_callback: progressCb });
-
-          let modelOpts;
-          if (isLargeTurbo) {
-            modelOpts = device === 'webgpu'
-              ? { device: 'webgpu', dtype: { encoder_model: hasShaderF16 ? 'fp16' : 'q4', decoder_model_merged: 'q4' }, progress_callback: progressCb }
-              : { device: 'wasm', dtype: { encoder_model: 'q4', decoder_model_merged: 'q4' }, progress_callback: progressCb };
-          } else {
-            modelOpts = device === 'webgpu'
-              ? { device: 'webgpu', dtype: { encoder_model: 'fp32', decoder_model_merged: 'q4' }, progress_callback: progressCb }
-              : { device: 'wasm', dtype: 'q8', progress_callback: progressCb };
+          return;
+        }
+        if (m.type === 'status') {
+          if (m.text) dom.whisperProgressFile.textContent = m.text;
+          if (m.backend) dom.whisperBackendPill.textContent = m.backend;
+          return;
+        }
+        if (m.type === 'notice') {
+          showToast(m.text, m.level || 'info', 4000);
+          return;
+        }
+        const p = workerPending.get(m.id);
+        if (!p) return;
+        if (m.type === 'token') {
+          // Live words stream into the bottom strip while Whisper is still decoding
+          if (m.text && !isWhisperHallucination(m.text) && !isFillerOnly(m.text)) {
+            const label = settings.outputMode === 'en_only' ? 'EN' : String(m.lang || '').toUpperCase();
+            updateLiveCaption(p.channelKey, m.text, label, true);
           }
-
-          const mdl = await WhisperForConditionalGeneration.from_pretrained(modelId, modelOpts);
-          return { proc, mdl };
-        };
-
-        try {
-          if (tryWebGpu) {
-            try {
-              const { proc, mdl } = await loadWithDevice('webgpu');
-              whisperProcessor = proc; whisperModel = mdl; whisperActiveDevice = 'webgpu';
-            } catch (gpuErr) {
-              console.warn('WebGPU load failed, falling back to WASM:', gpuErr);
-              showToast('WebGPU unavailable — switched to WASM CPU backend.', 'info', 3500);
-              const { proc, mdl } = await loadWithDevice('wasm');
-              whisperProcessor = proc; whisperModel = mdl; whisperActiveDevice = 'wasm';
-            }
-          } else {
-            const { proc, mdl } = await loadWithDevice('wasm');
-            whisperProcessor = proc; whisperModel = mdl; whisperActiveDevice = 'wasm';
-          }
-
-          if (whisperModel.generation_config) whisperModel.generation_config.forced_decoder_ids = null;
-          if (whisperModel.config) whisperModel.config.forced_decoder_ids = null;
-
-          whisperTokenMeta = buildWhisperTokenMetadata(whisperModel, whisperProcessor);
-          whisperLoadedModelId = modelId;
-
-          dom.whisperProgressBox.classList.add('hidden');
-          dom.backendBadgeText.textContent = `Local Whisper (${whisperActiveDevice.toUpperCase()}) • ${modelId.split('/')[1]}`;
-          dom.backendBadge.className = `status-pill ${whisperActiveDevice === 'webgpu' ? 'gpu' : 'active'}`;
-          showToast(`Local Whisper ready (${whisperActiveDevice.toUpperCase()})!`, 'success');
-        } catch (err) {
-          dom.whisperProgressBox.classList.add('hidden');
-          throw err;
+        } else if (m.type === 'result') {
+          workerPending.delete(m.id);
+          p.resolve(m);
+        } else if (m.type === 'error') {
+          workerPending.delete(m.id);
+          p.reject(new Error(m.message || 'Whisper worker error'));
         }
       }
 
-      async function detectWhisperLanguage(inputFeatures) {
-        const { Tensor, LogitsProcessor, LogitsProcessorList } = tfModule;
-        const meta = whisperTokenMeta;
+      function loadLocalWhisperModel() {
+        const modelId = settings.whisperModel || DEFAULT_WHISPER_MODEL;
+        if (whisperReady && whisperLoadedModelId === modelId) return Promise.resolve();
+        if (whisperLoadPromise && whisperLoadingModelId === modelId) return whisperLoadPromise;
 
-        class LangDetectLogitsProcessor extends LogitsProcessor {
-          constructor() {
-            super();
-            this.detectedLang = 'en';
-            this.confidence = 1.0;
-          }
-          _call(input_ids, logits) {
-            const data = logits.data;
-            let bestId = meta.langTokenIds[0];
-            let bestLogit = -Infinity;
-            for (let i = 0; i < meta.langTokenIds.length; i++) {
-              const tid = meta.langTokenIds[i];
-              if (data[tid] > bestLogit) { bestLogit = data[tid]; bestId = tid; }
-            }
-            let sumExp = 0;
-            for (let i = 0; i < meta.langTokenIds.length; i++) {
-              sumExp += Math.exp(data[meta.langTokenIds[i]] - bestLogit);
-            }
-            this.detectedLang = meta.idToLang[bestId] || 'en';
-            this.confidence = sumExp > 0 ? 1 / sumExp : 1.0;
+        whisperReady = false;
+        whisperLoadingModelId = modelId;
+        dom.whisperProgressBox.classList.remove('hidden');
+        dom.whisperProgressTitle.textContent = `Loading ${modelId} in background worker (cached after first download)...`;
+        dom.whisperProgressPct.textContent = '0%';
+        dom.whisperProgressFill.style.width = '0%';
+        dom.whisperProgressFile.textContent = 'Starting Whisper worker...';
 
-            const keepVal = data[bestId];
-            data.fill(-Infinity);
-            data[bestId] = keepVal;
-            return logits;
-          }
-        }
+        const canCache = (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')
+          && typeof caches !== 'undefined';
 
-        const proc = new LangDetectLogitsProcessor();
-        const decoderInputIds = new Tensor('int64', BigInt64Array.from([BigInt(meta.sotId)]), [1, 1]);
-        await whisperModel.generate({
-          inputs: inputFeatures,
-          decoder_input_ids: decoderInputIds,
-          logits_processor: new LogitsProcessorList([proc]),
-          max_new_tokens: 1,
-        });
-        return { detectedLang: proc.detectedLang, confidence: proc.confidence };
-      }
-
-      function createLiveTokenStreamer(channelKey, langLabel) {
-        if (!tfModule?.TextStreamer || !whisperProcessor?.tokenizer) return null;
-        let streamedText = '';
-        return new tfModule.TextStreamer(whisperProcessor.tokenizer, {
-          skip_prompt: true,
-          skip_special_tokens: true,
-          callback_function: (tokenText) => {
-            if (!tokenText) return;
-            streamedText += tokenText;
-            const trimmed = streamedText.trim();
-            if (trimmed && !isWhisperHallucination(trimmed)) {
-              updateLiveCaption(channelKey, trimmed, langLabel, true);
-            }
-          },
-        });
-      }
-
-      async function runWhisperTranscribePass(inputFeatures, langCode, taskName = 'transcribe', options = {}) {
-        const genArgs = {
-          inputs: inputFeatures,
-          language: langCode,
-          task: taskName,
-          return_timestamps: false,
-          max_new_tokens: options.maxNewTokens || 180,
-          no_repeat_ngram_size: 4,
-          repetition_penalty: 1.08,
-        };
-        if (options.streamer) genArgs.streamer = options.streamer;
-        const outputIds = await whisperModel.generate(genArgs);
-        return (whisperProcessor.batch_decode(outputIds, { skip_special_tokens: true })[0] || '').trim();
-      }
-
-      // Fast non-blocking rolling interim preview while user/call is still speaking
-      async function runInterimWhisperPreview(float32Pcm16k, channelKey) {
-        if (inferenceBusy || inferenceQueue.length > 0 || interimBusy || !isTranscribing || !whisperModel) return;
-        interimBusy = true;
-        try {
-          const ch = channels[channelKey];
-          const processed = await whisperProcessor(float32Pcm16k);
-          const features = processed.input_features;
-          const mode = settings.outputMode;
-          let lang = settings.language !== 'auto' ? settings.language : (ch.lastDetectedLang || 'en');
-
-          if (settings.language === 'auto' && (!ch.lastDetectedLang || (Date.now() - ch.lastDetectedAt) > 6000)) {
-            const det = await detectWhisperLanguage(features);
-            lang = det.detectedLang;
-            ch.lastDetectedLang = lang;
-            ch.lastDetectedAt = Date.now();
-          }
-
-          const taskName = mode === 'en_only' ? 'translate' : 'transcribe';
-          const streamer = createLiveTokenStreamer(channelKey, mode === 'en_only' ? 'EN' : lang.toUpperCase());
-          const text = await runWhisperTranscribePass(features, lang, taskName, { maxNewTokens: 64, streamer });
-
-          if (!isWhisperHallucination(text)) {
-            const refined = mode === 'en_only' ? 'EN' : refineLanguageLabel(text, lang);
-            updateLiveCaption(channelKey, text, refined, true);
-          }
-        } catch (_) {
-          // Silently ignore interim preview errors so final pipeline is unaffected
-        } finally {
-          interimBusy = false;
-          if (inferenceQueue.length > 0 && !inferenceBusy && isTranscribing) {
+        const promise = workerRequest({ type: 'load', modelId, canCache })
+          .then((res) => {
+            if (whisperLoadPromise !== promise) return; // superseded by another model choice
+            whisperReady = true;
+            whisperLoadedModelId = modelId;
+            whisperActiveDevice = res.device || 'wasm';
+            dom.whisperProgressBox.classList.add('hidden');
+            dom.backendBadgeText.textContent = `Local Whisper (${whisperActiveDevice.toUpperCase()}) • ${modelId.split('/')[1]}`;
+            dom.backendBadge.className = `status-pill ${whisperActiveDevice === 'webgpu' ? 'gpu' : 'active'}`;
+            showToast(`Local Whisper ready (${whisperActiveDevice.toUpperCase()})!`, 'success');
             processInferenceQueue();
-          }
-        }
+          })
+          .catch((err) => {
+            if (whisperLoadPromise === promise) dom.whisperProgressBox.classList.add('hidden');
+            throw err;
+          })
+          .finally(() => {
+            if (whisperLoadPromise === promise) { whisperLoadPromise = null; whisperLoadingModelId = null; }
+          });
+        whisperLoadPromise = promise;
+        return promise;
       }
 
-      async function transcribeWithLocalWhisper(float32Pcm16k, channelKey, timestampDate) {
-        await loadLocalWhisperModel(false);
+      function whisperMaxTokens(samples) {
+        const sec = samples / TARGET_SR;
+        return Math.min(400, Math.round(40 + sec * 14));
+      }
 
+      function whisperLangHint(ch) {
+        if (settings.language !== 'auto') return null;
+        return ch.lastDetectedLang && (Date.now() - ch.lastDetectedAt) < 60000 ? ch.lastDetectedLang : null;
+      }
+
+      // Rolling preview while someone is still talking. Only used when the hardware is
+      // fast enough (measured), and never while real chunks are waiting.
+      let interimBusy = false;
+      function maybeRunInterim(channelKey) {
         const ch = channels[channelKey];
-        const processed = await whisperProcessor(float32Pcm16k);
-        const features = processed.input_features;
+        if (
+          settings.engine !== 'whisper' || !whisperReady || interimBusy || inferenceBusy ||
+          inferenceQueue.length > 0 || avgInferMs === null || avgInferMs > INTERIM_MAX_INFER_MS ||
+          (ch.speechSamples - ch.lastInterimSamples) < INTERIM_MIN_NEW_SAMPLES ||
+          (Date.now() - ch.lastInterimTime) < INTERIM_COOLDOWN_MS
+        ) return;
+
+        ch.lastInterimSamples = ch.speechSamples;
+        ch.lastInterimTime = Date.now();
+        const full = concatFloat32(ch.speechBuf);
+        const windowSlice = full.length > INTERIM_WINDOW_SAMPLES ? full.slice(full.length - INTERIM_WINDOW_SAMPLES) : full;
+
+        interimBusy = true;
+        workerRequest({
+          type: 'transcribe',
+          audio: windowSlice,
+          language: settings.language === 'auto' ? null : settings.language,
+          langHint: whisperLangHint(ch),
+          task: settings.outputMode === 'en_only' ? 'translate' : 'transcribe',
+          maxNewTokens: 64,
+          stream: true,
+        }, { channelKey, interim: true }, [windowSlice.buffer])
+          .catch(() => {})
+          .finally(() => { interimBusy = false; });
+      }
+
+      async function transcribeWithLocalWhisper(job) {
+        await loadLocalWhisperModel();
+        const ch = channels[job.channelKey];
         const mode = settings.outputMode;
-        const forcedLang = settings.language;
+        const pcm = job.pcm;
+        const res = await workerRequest({
+          type: 'transcribe',
+          audio: pcm,
+          language: settings.language === 'auto' ? null : settings.language,
+          langHint: whisperLangHint(ch),
+          task: mode === 'en_only' ? 'translate' : 'transcribe',
+          alsoTranslate: mode === 'orig_en' || mode === 'orig_roman_en',
+          maxNewTokens: whisperMaxTokens(pcm.length),
+          stream: true,
+        }, { channelKey: job.channelKey }, [pcm.buffer]);
 
-        let detectedLang = forcedLang !== 'auto' ? forcedLang : 'en';
-        let confidence = 1.0;
-
-        const runFullFlow = async () => {
-          if (forcedLang === 'auto') {
-            const det = await detectWhisperLanguage(features);
-            detectedLang = det.detectedLang;
-            confidence = det.confidence;
-            ch.lastDetectedLang = detectedLang;
-            ch.lastDetectedAt = Date.now();
-          }
-          const taskName = mode === 'en_only' ? 'translate' : 'transcribe';
-          const streamer = createLiveTokenStreamer(channelKey, mode === 'en_only' ? 'EN' : detectedLang.toUpperCase());
-          return await runWhisperTranscribePass(features, detectedLang, taskName, { maxNewTokens: 180, streamer });
-        };
-
-        let text = '';
-        try {
-          text = await runFullFlow();
-        } catch (firstErr) {
-          if (whisperActiveDevice === 'webgpu') {
-            showToast('WebGPU inference failed — switching to WASM backend...', 'warning', 3500);
-            await loadLocalWhisperModel(true);
-            text = await runFullFlow();
-          } else {
-            throw firstErr;
-          }
+        lastInferMs = res.ms;
+        avgInferMs = avgInferMs === null ? res.ms : Math.round(avgInferMs * 0.7 + res.ms * 0.3);
+        if (res.device && res.device !== whisperActiveDevice) {
+          whisperActiveDevice = res.device;
+          syncEngineUI();
         }
 
-        if (isWhisperHallucination(text)) return;
+        if (res.text && res.lang && (res.noSpeechProb || 0) < 0.5) {
+          ch.lastDetectedLang = res.lang;
+          ch.lastDetectedAt = Date.now();
+        }
 
-        const refinedLang = mode === 'en_only' ? 'EN' : refineLanguageLabel(text, detectedLang);
-        let translation = '';
+        commitTranscript(job, res.text, res.lang, {
+          translation: res.translation || '',
+          confidence: Math.round((res.langProb || 1) * 100),
+        }, {
+          noSpeechProb: res.noSpeechProb,
+          avgLogprob: res.avgLogprob,
+        });
+      }
+
+      // =====================================================================
+      // TRANSCRIPT QUALITY GATE (hallucinations, repeats, speaker echo)
+      // =====================================================================
+      const recentCommits = []; // { channelKey, norm, words, at }
+
+      function normalizeForCompare(text) {
+        return (text || '')
+          .toLowerCase()
+          .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+      }
+
+      function isFillerOnly(text) {
+        return FILLER_ALWAYS_DROP_RE.test((text || '').trim());
+      }
+
+      // "Thank you." / "Okay." / "Bye." are the classic Whisper hallucinations on noise,
+      // music and silence. Keep them only when the audio clearly contained real speech.
+      function isSuspectShortPhrase(text, job, q) {
+        if (!FILLER_SUSPECT_RE.test((text || '').trim())) return false;
+        const base = channelBaseThreshold(job.channelKey);
+        if (typeof q.noSpeechProb === 'number' && q.noSpeechProb > 0.1) return true;
+        if (typeof q.avgLogprob === 'number' && q.avgLogprob < -0.45) return true;
+        if ((job.voicedSec || 0) < 1.0) return true;
+        if ((job.meanRms || 0) < base * 2.5) return true;
+        return false;
+      }
+
+      function isNoSpeech(q) {
+        const nsp = q.noSpeechProb;
+        const lp = q.avgLogprob;
+        if (typeof nsp !== 'number') return false;
+        if (nsp > 0.6 && (typeof lp !== 'number' || lp < -0.8)) return true; // OpenAI Whisper's rule
+        if (nsp > 0.85) return true;
+        return false;
+      }
+
+      function isRecentDuplicate(channelKey, norm, at) {
+        const words = norm.split(' ').length;
+        if (words > 6) return false;
+        return recentCommits.some((c) => c.channelKey === channelKey && c.norm === norm && Math.abs(at - c.at) < 25000);
+      }
+
+      // Call audio playing through speakers leaks into the mic. If the mic heard the same
+      // words the call channel already transcribed, drop the mic copy.
+      function isEchoOfRemote(norm, at) {
+        const micWords = norm.split(' ').filter(Boolean);
+        if (micWords.length < 2) return false;
+        for (const c of recentCommits) {
+          if (c.channelKey !== 'remote' || Math.abs(at - c.at) > 15000) continue;
+          const set = new Set(c.norm.split(' '));
+          let hit = 0;
+          for (const w of micWords) if (set.has(w)) hit++;
+          if (hit / micWords.length >= 0.6) return true;
+        }
+        return false;
+      }
+
+      function restoreLiveCaption(channelKey) {
+        const ch = channels[channelKey];
+        const textEl = channelKey === 'remote' ? dom.liveTextRemote : dom.liveTextMic;
+        if (ch.lastCaption) updateLiveCaption(channelKey, ch.lastCaption.text, ch.lastCaption.lang, false);
+        else { textEl.textContent = '—'; textEl.classList.remove('is-streaming', 'is-committed'); }
+      }
+
+      function cleanTranscriptText(text) {
+        return (text || '')
+          .replace(/\s+/g, ' ')
+          .replace(/^[\s\-–—>]+/, '')
+          .trim();
+      }
+
+      /**
+       * Single entry point for every engine. Applies all quality filters, then appends
+       * the line to the transcript. Returns true if the line was kept.
+       */
+      function commitTranscript(job, rawText, detectedIso, extra = {}, q = {}) {
+        const channelKey = job.channelKey;
+        const text = cleanTranscriptText(rawText);
+        const at = (job.timestampDate || new Date()).getTime();
+        const norm = normalizeForCompare(text);
+
+        const reject =
+          !text || !norm ||
+          isWhisperHallucination(text) ||
+          isFillerOnly(text) ||
+          isNoSpeech(q) ||
+          isSuspectShortPhrase(text, job, q) ||
+          isRecentDuplicate(channelKey, norm, at) ||
+          (channelKey === 'mic' && isEchoOfRemote(norm, at));
+
+        if (reject) {
+          restoreLiveCaption(channelKey);
+          return false;
+        }
+
+        const mode = settings.outputMode;
+        const refinedLang = mode === 'en_only' ? 'EN' : refineLanguageLabel(text, detectedIso);
         let romanization = '';
-
-        if ((mode === 'orig_en' || mode === 'orig_roman_en') && detectedLang !== 'en' && refinedLang !== 'EN') {
-          try {
-            const transText = await runWhisperTranscribePass(features, detectedLang, 'translate');
-            if (!isWhisperHallucination(transText) && transText.toLowerCase() !== text.toLowerCase()) {
-              translation = transText;
-            }
-          } catch (_) {}
-        }
-
         if (mode === 'orig_roman' || mode === 'orig_roman_en') {
-          romanization = computeRomanization(text, detectedLang);
+          romanization = computeRomanization(text, (detectedIso || '').toLowerCase());
         }
 
-        // Keep newest committed words softly displayed in the live strip (cursor off)
+        channels[channelKey].lastCaption = { text, lang: refinedLang };
         updateLiveCaption(channelKey, text, refinedLang, false);
+
+        recentCommits.push({ channelKey, norm, at });
+        while (recentCommits.length > 40) recentCommits.shift();
 
         addTranscriptEntry({
           id: 'ent_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
-          timestamp: formatTimeHHMMSS(timestampDate),
+          timestamp: formatTimeHHMMSS(job.timestampDate),
           source: channelKey,
           speaker: channelKey === 'mic' ? settings.userLabel : settings.remoteLabel,
           language: refinedLang,
-          confidence: Math.round((confidence || 1) * 100),
+          confidence: extra.confidence ?? 100,
           text,
           romanization,
-          translation,
+          translation: extra.translation || '',
           starred: false,
         });
+        return true;
       }
 
       // =====================================================================
@@ -2890,16 +3402,16 @@
         }
       }
 
-      async function transcribeWithGemini(float32Pcm16k, channelKey, timestampDate) {
-        const wavBlob = float32ToWavBlob(float32Pcm16k, TARGET_SR);
+      async function transcribeWithGemini(job) {
+        const wavBlob = float32ToWavBlob(job.pcm, TARGET_SR);
         const b64 = await blobToBase64(wavBlob);
         const model = settings.geminiModel || DEFAULT_GEMINI_MODEL;
         const apiKey = settings.geminiApiKey || '';
         const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
 
         const prompt = settings.outputMode === 'en_only'
-          ? 'Transcribe this audio and translate into English. Return ONLY the text, or empty string if silent.'
-          : 'Transcribe this audio verbatim in its original spoken language (Hindi, Hinglish, Japanese, English, etc.). Do NOT translate. Return ONLY the spoken text, or empty string if silent.';
+          ? 'Transcribe this audio and translate into English. Return ONLY the text, or an empty string if there is no clear human speech or singing.'
+          : 'Transcribe this audio verbatim in its original spoken language (Hindi, Hinglish, Japanese, English, etc.). Do NOT translate. Return ONLY the spoken or sung words, or an empty string if there is no clear human speech. Never output sound descriptions like [music].';
 
         const res = await fetchWithBackoff(url, {
           method: 'POST',
@@ -2911,33 +3423,28 @@
 
         const data = await res.json();
         const text = (data?.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
-        if (isWhisperHallucination(text)) return;
-
-        const lang = settings.outputMode === 'en_only' ? 'EN' : refineLanguageLabel(text, settings.language === 'auto' ? 'AUTO' : settings.language);
-        updateLiveCaption(channelKey, text, lang, false);
-
-        addTranscriptEntry({
-          id: 'ent_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
-          timestamp: formatTimeHHMMSS(timestampDate),
-          source: channelKey,
-          speaker: channelKey === 'mic' ? settings.userLabel : settings.remoteLabel,
-          language: lang,
-          text,
-          starred: false,
-        });
+        commitTranscript(job, text, settings.language === 'auto' ? 'AUTO' : settings.language);
       }
 
-      async function transcribeWithGroq(float32Pcm16k, channelKey, timestampDate) {
+      const GROQ_LANG_NAMES = {
+        english: 'en', hindi: 'hi', japanese: 'ja', urdu: 'ur', tamil: 'ta', telugu: 'te', marathi: 'mr',
+        bengali: 'bn', gujarati: 'gu', punjabi: 'pa', spanish: 'es', french: 'fr', german: 'de',
+        korean: 'ko', chinese: 'zh', arabic: 'ar', portuguese: 'pt', russian: 'ru', indonesian: 'id',
+      };
+
+      async function transcribeWithGroq(job) {
         if (!settings.groqApiKey) {
           const err = new Error('Groq API key is missing.');
           err.status = 401;
           throw err;
         }
-        const wavBlob = float32ToWavBlob(float32Pcm16k, TARGET_SR);
+        const wavBlob = float32ToWavBlob(job.pcm, TARGET_SR);
         const form = new FormData();
         form.append('file', wavBlob, 'chunk.wav');
         form.append('model', 'whisper-large-v3-turbo');
-        if (settings.language !== 'auto') form.append('language', settings.language);
+        form.append('response_format', 'verbose_json');
+        form.append('temperature', '0');
+        if (settings.language !== 'auto' && settings.outputMode !== 'en_only') form.append('language', settings.language);
 
         const endpoint = settings.outputMode === 'en_only'
           ? 'https://api.groq.com/openai/v1/audio/translations'
@@ -2950,65 +3457,119 @@
         });
 
         const data = await res.json();
-        const text = (data?.text || '').trim();
-        if (isWhisperHallucination(text)) return;
-
-        const lang = settings.outputMode === 'en_only' ? 'EN' : refineLanguageLabel(text, settings.language === 'auto' ? 'AUTO' : settings.language);
-        updateLiveCaption(channelKey, text, lang, false);
-
-        addTranscriptEntry({
-          id: 'ent_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
-          timestamp: formatTimeHHMMSS(timestampDate),
-          source: channelKey,
-          speaker: channelKey === 'mic' ? settings.userLabel : settings.remoteLabel,
-          language: lang,
-          text,
-          starred: false,
-        });
+        let text = (data?.text || '').trim();
+        const q = {};
+        if (Array.isArray(data?.segments) && data.segments.length) {
+          // Drop segments Whisper itself marks as "no speech"
+          const kept = data.segments.filter((s) => !(s.no_speech_prob > 0.6 && s.avg_logprob < -0.8));
+          text = kept.map((s) => (s.text || '').trim()).join(' ').trim();
+          if (kept.length) {
+            q.noSpeechProb = Math.min(...kept.map((s) => s.no_speech_prob ?? 0));
+            q.avgLogprob = kept.reduce((a, s) => a + (s.avg_logprob ?? 0), 0) / kept.length;
+          }
+        }
+        const langIso = GROQ_LANG_NAMES[String(data?.language || '').toLowerCase()]
+          || (settings.language === 'auto' ? 'AUTO' : settings.language);
+        commitTranscript(job, text, langIso, {}, q);
       }
 
       // =====================================================================
-      // BOUNDED PRIORITY INFERENCE QUEUE
+      // BACKPRESSURE-AWARE INFERENCE QUEUE
+      // - Never silently drops speech while it can catch up.
+      // - When behind, merges queued chunks of the same speaker into one request
+      //   (Whisper always encodes a 30 s window, so merging is almost free).
       // =====================================================================
-      function enqueueAudioChunk(float32Pcm16k, channelKey, timestampDate) {
-        if (inferenceQueue.length >= MAX_QUEUE_SIZE) inferenceQueue.shift();
-        inferenceQueue.push({ float32Pcm16k, channelKey, timestampDate });
+      let droppedBacklogSec = 0;
+
+      function queuedSeconds() {
+        return inferenceQueue.reduce((a, j) => a + j.pcm.length, 0) / TARGET_SR;
+      }
+
+      function enqueueAudioChunk(job) {
+        inferenceQueue.push(job);
+        let backlog = queuedSeconds();
+        while (backlog > MAX_BACKLOG_SEC && inferenceQueue.length > 1) {
+          const dropped = inferenceQueue.shift();
+          const sec = dropped.pcm.length / TARGET_SR;
+          backlog -= sec;
+          droppedBacklogSec += sec;
+          if (droppedBacklogSec >= 5) {
+            showToast('Transcription is falling behind — skipped some old audio. Try a smaller model or Groq.', 'warning', 5000);
+            droppedBacklogSec = 0;
+          }
+        }
         updateTelemetryBadge();
         processInferenceQueue();
       }
 
+      function takeNextJob() {
+        const first = inferenceQueue.shift();
+        const maxSamples = MAX_MERGED_SEC * TARGET_SR;
+        const parts = [first];
+        let total = first.pcm.length;
+        for (let i = 0; i < inferenceQueue.length;) {
+          const j = inferenceQueue[i];
+          if (j.channelKey !== first.channelKey) { i++; continue; }
+          if (total + MERGE_GAP_SAMPLES + j.pcm.length > maxSamples) break; // keep per-speaker order
+          parts.push(j);
+          total += MERGE_GAP_SAMPLES + j.pcm.length;
+          inferenceQueue.splice(i, 1);
+        }
+        if (parts.length === 1) return first;
+
+        const gap = new Float32Array(MERGE_GAP_SAMPLES);
+        const arrays = [];
+        parts.forEach((p, idx) => { if (idx) arrays.push(gap); arrays.push(p.pcm); });
+        const voicedSec = parts.reduce((a, p) => a + (p.voicedSec || 0), 0);
+        const meanRms = parts.reduce((a, p) => a + (p.meanRms || 0) * (p.voicedSec || 0), 0) / (voicedSec || 1);
+        return {
+          pcm: concatFloat32(arrays),
+          channelKey: first.channelKey,
+          timestampDate: first.timestampDate,
+          voicedSec,
+          meanRms,
+        };
+      }
+
       async function processInferenceQueue() {
-        if (inferenceBusy || interimBusy || !inferenceQueue.length) return;
+        if (inferenceBusy || !inferenceQueue.length) return;
+
+        if (settings.engine === 'whisper' && !whisperReady) {
+          // Model still loading: chunks wait in the queue, the ready handler resumes us.
+          if (!whisperLoadPromise) {
+            loadLocalWhisperModel().catch((err) => showToast('Failed to load Local Whisper: ' + err.message, 'error', 5000));
+          }
+          return;
+        }
+
         inferenceBusy = true;
         updateTelemetryBadge();
-
         try {
-          while (inferenceQueue.length > 0 && isTranscribing) {
-            const job = inferenceQueue.shift();
+          while (inferenceQueue.length > 0) {
+            const job = takeNextJob();
             updateTelemetryBadge();
-
-            if (settings.engine === 'whisper') {
-              await transcribeWithLocalWhisper(job.float32Pcm16k, job.channelKey, job.timestampDate);
-            } else if (settings.engine === 'gemini') {
-              await transcribeWithGemini(job.float32Pcm16k, job.channelKey, job.timestampDate);
-            } else if (settings.engine === 'groq') {
-              await transcribeWithGroq(job.float32Pcm16k, job.channelKey, job.timestampDate);
-            }
-          }
-        } catch (err) {
-          if (err.status === 401 || err.status === 403) {
-            stopLiveTranscription();
-            showAlertBanner(
-              `API Authentication Error (${err.status}). Add a valid API key in Settings or switch to Free Local Whisper AI.`,
-              false,
-              { label: 'Open Settings', onClick: openSettingsModal },
-              {
-                label: 'Switch to Local Whisper',
-                onClick: () => { settings.engine = 'whisper'; saveSettings(); syncEngineUI(); hideAlertBanner(); },
+            try {
+              if (settings.engine === 'whisper') await transcribeWithLocalWhisper(job);
+              else if (settings.engine === 'gemini') await transcribeWithGemini(job);
+              else if (settings.engine === 'groq') await transcribeWithGroq(job);
+            } catch (err) {
+              if (err.status === 401 || err.status === 403) {
+                stopLiveTranscription({ flush: false });
+                showAlertBanner(
+                  `API Authentication Error (${err.status}). Add a valid API key in Settings or switch to Free Local Whisper AI.`,
+                  false,
+                  { label: 'Open Settings', onClick: openSettingsModal },
+                  {
+                    label: 'Switch to Local Whisper',
+                    onClick: () => { settings.engine = 'whisper'; saveSettings(); syncEngineUI(); hideAlertBanner(); },
+                  }
+                );
+                break;
               }
-            );
-          } else {
-            showToast(`Transcription error: ${err.message}`, 'error', 4000);
+              console.error('Transcription error:', err);
+              showToast(`Transcription error: ${err.message}`, 'error', 4000);
+              restoreLiveCaption(job.channelKey);
+            }
           }
         } finally {
           inferenceBusy = false;
@@ -3041,19 +3602,23 @@
           startBrowserSpeech();
         } else if (settings.engine === 'whisper') {
           try {
-            await loadLocalWhisperModel(false);
+            await loadLocalWhisperModel();
           } catch (err) {
-            stopLiveTranscription();
+            stopLiveTranscription({ flush: false });
             showToast('Failed to load Local Whisper: ' + err.message, 'error', 5000);
           }
         }
       }
 
-      function stopLiveTranscription() {
+      function stopLiveTranscription(opts = {}) {
+        const flush = opts.flush !== false;
+        // Don't lose the sentence that was being spoken when Stop was pressed:
+        // it is queued and the queue keeps draining in the background.
+        if (flush && isTranscribing && settings.engine !== 'browser') flushPendingSpeech();
         isTranscribing = false;
         clearInterval(timerInterval);
         stopBrowserSpeech();
-        inferenceQueue = [];
+        if (!flush) inferenceQueue = [];
         resetChannelVad(channels.remote);
         resetChannelVad(channels.mic);
 
@@ -3174,10 +3739,11 @@
       function openSettingsModal() {
         dom.settingVadSlider.value = String(settings.vadThreshold);
         dom.vadValLabel.textContent = String(settings.vadThreshold);
-        if (settings.vadThreshold === 0.005) dom.settingSensitivityPreset.value = 'high';
-        else if (settings.vadThreshold === 0.014) dom.settingSensitivityPreset.value = 'normal';
-        else if (settings.vadThreshold === 0.025) dom.settingSensitivityPreset.value = 'low';
-        else dom.settingSensitivityPreset.value = 'custom';
+        dom.settingMicVadSlider.value = String(settings.micVadThreshold);
+        dom.micVadValLabel.textContent = String(settings.micVadThreshold);
+        const presetKey = Object.keys(VAD_PRESETS).find((k) =>
+          VAD_PRESETS[k].call === settings.vadThreshold && VAD_PRESETS[k].mic === settings.micVadThreshold);
+        dom.settingSensitivityPreset.value = presetKey || 'custom';
 
         dom.settingUserLabel.value = settings.userLabel;
         dom.settingRemoteLabel.value = settings.remoteLabel;
@@ -3248,7 +3814,7 @@
 
         dom.headerEngineSelect.addEventListener('change', () => {
           const wasLive = isTranscribing;
-          if (wasLive) stopLiveTranscription();
+          if (wasLive) stopLiveTranscription({ flush: false });
           settings.engine = dom.headerEngineSelect.value;
           saveSettings();
           syncEngineUI();
@@ -3261,7 +3827,12 @@
           whisperLoadedModelId = null;
           saveSettings();
           syncEngineUI();
-          showToast(`Selected ${settings.whisperModel.split('/')[1]} — will load on Start Live.`, 'info');
+          if (isTranscribing && settings.engine === 'whisper') {
+            loadLocalWhisperModel().catch((err) => showToast('Failed to load Local Whisper: ' + err.message, 'error', 5000));
+            showToast(`Switching to ${settings.whisperModel.split('/')[1]}...`, 'info');
+          } else {
+            showToast(`Selected ${settings.whisperModel.split('/')[1]} — will load on Start Live.`, 'info');
+          }
         });
 
         dom.headerBrowserRouteSelect.addEventListener('change', () => {
@@ -3369,19 +3940,26 @@
         dom.btnCancelSettings.addEventListener('click', () => dom.settingsModal.classList.add('hidden'));
 
         dom.settingSensitivityPreset.addEventListener('change', () => {
-          const map = { high: 0.005, normal: 0.014, low: 0.025 };
-          if (map[dom.settingSensitivityPreset.value] !== undefined) {
-            dom.settingVadSlider.value = String(map[dom.settingSensitivityPreset.value]);
+          const preset = VAD_PRESETS[dom.settingSensitivityPreset.value];
+          if (preset) {
+            dom.settingVadSlider.value = String(preset.call);
             dom.vadValLabel.textContent = dom.settingVadSlider.value;
+            dom.settingMicVadSlider.value = String(preset.mic);
+            dom.micVadValLabel.textContent = dom.settingMicVadSlider.value;
           }
         });
         dom.settingVadSlider.addEventListener('input', () => {
           dom.vadValLabel.textContent = dom.settingVadSlider.value;
           dom.settingSensitivityPreset.value = 'custom';
         });
+        dom.settingMicVadSlider.addEventListener('input', () => {
+          dom.micVadValLabel.textContent = dom.settingMicVadSlider.value;
+          dom.settingSensitivityPreset.value = 'custom';
+        });
 
         dom.btnSaveSettings.addEventListener('click', () => {
-          settings.vadThreshold = Number(dom.settingVadSlider.value) || 0.005;
+          settings.vadThreshold = Number(dom.settingVadSlider.value) || DEFAULT_CALL_VAD;
+          settings.micVadThreshold = Number(dom.settingMicVadSlider.value) || DEFAULT_MIC_VAD;
           settings.userLabel = dom.settingUserLabel.value.trim() || 'You';
           settings.remoteLabel = dom.settingRemoteLabel.value.trim() || 'Call / Remote';
           settings.geminiModel = dom.settingGeminiModel.value.trim() || DEFAULT_GEMINI_MODEL;
@@ -3469,9 +4047,8 @@
         if (navigator.gpu) {
           try { hasGpu = !!(await navigator.gpu.requestAdapter()); } catch (_) {}
         }
-        settings.whisperModel = hasGpu
-          ? 'onnx-community/whisper-large-v3-turbo'
-          : 'onnx-community/whisper-small';
+        // Small is real-time on almost any machine; Turbo is opt-in (more accurate, much heavier).
+        settings.whisperModel = hasGpu ? DEFAULT_WHISPER_MODEL : 'onnx-community/whisper-base';
         syncEngineUI();
       }
 
