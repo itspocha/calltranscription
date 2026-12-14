@@ -547,6 +547,21 @@
       border-color: var(--amber-border);
     }
     .entry-card.starred-card { border-left: 3px solid var(--amber-bright); }
+    .entry-card.ghost-card {
+      border-style: dashed;
+      opacity: 0.78;
+      background: transparent;
+    }
+    .entry-card.ghost-card .entry-text { color: var(--text-muted); font-style: italic; }
+    .ghost-live {
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      color: var(--rose-bright, #fb7185);
+      margin-left: 6px;
+      animation: ghostPulse 1.2s ease-in-out infinite;
+    }
+    @keyframes ghostPulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
 
     .entry-meta {
       display: flex;
@@ -1048,8 +1063,9 @@
 
         <!-- 4-Engine Selector -->
         <select id="headerEngineSelect" class="header-select" title="Select Transcription Engine">
-          <option value="whisper">Local Whisper AI (Free • Auto-Lang • Call + Mic)</option>
-          <option value="browser">Browser Speech (Free • Instant • Call + Mic)</option>
+          <option value="hybrid">Hybrid (Recommended • Mic instant + Call via Whisper)</option>
+          <option value="whisper">Local Whisper AI (Free • Offline • Call + Mic)</option>
+          <option value="browser">Browser Speech (Free • Instant • Mic only)</option>
           <option value="gemini">Gemini AI (Cloud API • Call + Mic)</option>
           <option value="groq">Groq Whisper (Cloud API • Large-v3-Turbo • Call + Mic)</option>
         </select>
@@ -1544,7 +1560,7 @@
             : { encoder_model: 'q4', decoder_model_merged: 'q4' };
         } else {
           dtype = dev === 'webgpu'
-            ? { encoder_model: 'fp32', decoder_model_merged: 'q4' }
+            ? { encoder_model: 'fp32', decoder_model_merged: 'q4' } // fp16 encoders of small/base give garbage in-browser
             : 'q8';
         }
         const mdl = await tf.WhisperForConditionalGeneration.from_pretrained(modelId, {
@@ -1618,6 +1634,7 @@
       const eos = Array.isArray(g.eos_token_id) ? g.eos_token_id[0] : g.eos_token_id;
       const noSpeech = [idOf('<|nospeech|>'), idOf('<|nocaptions|>')].find((v) => v >= 0);
       return {
+        multilingual: g.is_multilingual !== false && Object.keys(idToLang).length > 0,
         sot: g.decoder_start_token_id ?? idOf('<|startoftranscript|>'),
         eot: eos ?? idOf('<|endoftext|>'),
         transcribe: taskToId.transcribe ?? idOf('<|transcribe|>'),
@@ -1644,11 +1661,14 @@
       const forcedLangId = lang && M.langToId[lang] != null ? M.langToId[lang] : -1;
       const hintId = langHint && M.langToId[langHint] != null ? M.langToId[langHint] : -1;
       const taskId = task === 'translate' ? M.translate : M.transcribe;
-      const st = { lang: lang || 'en', langProb: 1, noSpeech: 0, sumLp: 0, nTok: 0 };
+      const st = { lang: M.multilingual ? (lang || 'en') : 'en', langProb: 1, noSpeech: 0, sumLp: 0, nTok: 0 };
+      // Prompt after <|startoftranscript|>: multilingual = lang, task, notimestamps; English-only (.en) = notimestamps
+      const plan = M.multilingual ? ['lang', 'task', 'nots'] : ['nots'];
 
       class Controller extends tf.LogitsProcessor {
         _call(inputIds, logits) {
-          const len = inputIds[0].length;
+          const seq = inputIds[0];
+          const len = seq.length;
           const data = logits.data;
           const V = logits.dims[logits.dims.length - 1];
 
@@ -1658,7 +1678,10 @@
             let s = 0;
             for (let i = 0; i < V; i++) s += Math.exp(data[i] - mx);
             if (M.noSpeech >= 0) st.noSpeech = Math.exp(data[M.noSpeech] - mx) / s;
+          }
 
+          const step = plan[len - 1];
+          if (step === 'lang') {
             let best = M.langIds[0];
             let bl = -Infinity;
             for (const t of M.langIds) if (data[t] > bl) { bl = data[t]; best = t; }
@@ -1672,11 +1695,22 @@
             st.lang = M.idToLang[chosen] || 'en';
             st.langProb = forcedLangId >= 0 ? 1 : p(chosen);
             forceToken(data, chosen);
-          } else if (len === 2) {
+          } else if (step === 'task') {
             forceToken(data, taskId);
-          } else if (len === 3) {
+          } else if (step === 'nots') {
             forceToken(data, M.noTs);
           } else {
+            // Stop decoder loops ("you you you…", a phrase repeated forever) cheaply:
+            // if the same 1–8 token pattern repeats many times in a row, end the text.
+            // (Song refrains repeated a few times are untouched.)
+            const textLen = len - plan.length - 1;
+            for (let pl = 1; pl <= 8; pl++) {
+              const reps = pl <= 2 ? 8 : 5;
+              if (textLen < pl * reps) continue;
+              let loop = true;
+              for (let i = 0; i < pl * (reps - 1) && loop; i++) if (seq[len - 1 - i] !== seq[len - 1 - i - pl]) loop = false;
+              if (loop) { forceToken(data, M.eot); return logits; }
+            }
             // Text only: block timestamps / special tokens (everything after end-of-text)
             if (M.eot >= 0 && M.eot + 1 < V) data.fill(-Infinity, M.eot + 1, V);
             let mx = -Infinity;
@@ -1712,9 +1746,7 @@
         inputs: features,
         decoder_input_ids: [M.sot],
         logits_processor: lpList,
-        max_new_tokens: maxNewTokens + 3,
-        no_repeat_ngram_size: 4,
-        repetition_penalty: 1.05,
+        max_new_tokens: maxNewTokens + plan.length,
         ...(streamer ? { streamer } : {}),
       });
       const text = (processor.batch_decode(outputIds, { skip_special_tokens: true })[0] || '').trim();
@@ -1748,7 +1780,7 @@
       }
 
       let translation = '';
-      if (msg.alsoTranslate && r.text && r.lang !== 'en') {
+      if (msg.alsoTranslate && meta.multilingual && r.text && r.lang !== 'en') {
         try {
           const t = await decode(feats, r.lang, 'translate', msg.maxNewTokens, null, null);
           if (t.text && t.text.toLowerCase() !== r.text.toLowerCase()) translation = t.text;
@@ -1771,20 +1803,25 @@
 
       const TARGET_SR = 16000;
       const PRE_ROLL_SAMPLES = Math.round(TARGET_SR * 0.35);       // 0.35s pre-roll
-      const SILENCE_END_SAMPLES = Math.round(TARGET_SR * 0.7);     // 0.7s pause ends utterance
+      const SILENCE_END_SAMPLES = Math.round(TARGET_SR * 0.55);    // 0.55s pause ends utterance
       const MIN_SEGMENT_SAMPLES = Math.round(TARGET_SR * 0.6);     // never send < 0.6s of audio
       const MIN_VOICED_SEC_MIC = 0.45;                             // mic: need ≥0.45s of real voice
       const MIN_VOICED_SEC_CALL = 0.35;                            // call: need ≥0.35s of real voice
       const DEFAULT_CALL_VAD = 0.006;
       const DEFAULT_MIC_VAD = 0.015;
-      const INTERIM_MIN_NEW_SAMPLES = Math.round(TARGET_SR * 1.6); // 1.6s new speech triggers rolling preview
-      const INTERIM_COOLDOWN_MS = 1800;                            // ~1.8s rolling live cadence
-      const INTERIM_WINDOW_SAMPLES = Math.round(TARGET_SR * 6);    // Last 6s window for fast interim
-      const INTERIM_MAX_INFER_MS = 900;                            // previews only on fast hardware
+      const INTERIM_MIN_NEW_SAMPLES = Math.round(TARGET_SR * 0.8); // ≥0.8s new speech triggers a live preview
+      const INTERIM_MIN_COOLDOWN_MS = 900;                         // previews at most ~1/s (slower on slow GPUs)
+      const INTERIM_WINDOW_SAMPLES = Math.round(TARGET_SR * 15);   // preview the whole sentence so far
       const MAX_MERGED_SEC = 28;                                   // Whisper window is 30s
       const MERGE_GAP_SAMPLES = Math.round(TARGET_SR * 0.25);
       const MAX_BACKLOG_SEC = 90;
-      const SETTINGS_VERSION = 5;
+      const SETTINGS_VERSION = 6;
+      // When the language is English, these models are swapped for their English-only
+      // versions automatically (more accurate English, no language-detection mistakes).
+      const ENGLISH_ONLY_VARIANTS = {
+        'onnx-community/whisper-small': 'onnx-community/whisper-small.en',
+        'onnx-community/whisper-base': 'onnx-community/whisper-base.en',
+      };
       const DEFAULT_WHISPER_MODEL = 'onnx-community/whisper-small';
       const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash-preview-09-2025';
       const VAD_PRESETS = {
@@ -1824,6 +1861,7 @@
       let settings = {
         engine: 'whisper',
         settingsVersion: SETTINGS_VERSION,
+        engine: 'hybrid',
         whisperModel: DEFAULT_WHISPER_MODEL,
         whisperModelUserChosen: false,
         browserRoute: 'auto',
@@ -2274,7 +2312,7 @@
           return db;
         };
         const qCount = inferenceQueue.length + (inferenceBusy ? 1 : 0);
-        const speed = (settings.engine === 'whisper' && lastInferMs !== null) ? ` • ${(lastInferMs / 1000).toFixed(1)}s/chunk` : '';
+        const speed = (engineUsesWhisper() && lastInferMs !== null) ? ` • ${(lastInferMs / 1000).toFixed(1)}s/chunk` : '';
         dom.telemetryBadge.textContent = `Call: ${fmtCh(channels.remote)} • Mic: ${fmtCh(channels.mic)} • Q: ${qCount}${speed}`;
       }
 
@@ -2304,6 +2342,10 @@
               saved.micVadThreshold = DEFAULT_MIC_VAD;
               // Old auto-picked default (large-v3-turbo) was too heavy for real-time
               if (!saved.whisperModelUserChosen) saved.whisperModel = DEFAULT_WHISPER_MODEL;
+            }
+            if ((saved.settingsVersion || 0) < 6) {
+              // v6: Hybrid is the new default (Mic = instant Browser Speech, Call = Whisper)
+              if (!saved.engine || saved.engine === 'whisper' || saved.engine === 'browser') saved.engine = 'hybrid';
               saved.settingsVersion = SETTINGS_VERSION;
             }
             settings = { ...settings, ...saved };
@@ -2500,11 +2542,85 @@
         return card;
       }
 
+      // ---- Live "ghost" lines: words appear in the transcript WHILE someone is talking,
+      // then get replaced by the final line. Only the ghost's own text node is touched,
+      // so the user's selection / scroll position elsewhere is never disturbed.
+      const ghosts = { remote: null, mic: null };
+
+      function ghostVisible(channelKey) {
+        return activeFilter === 'all' || activeFilter === channelKey;
+      }
+
+      function setGhost(channelKey, text, lang) {
+        const clean = (text || '').trim();
+        if (!clean || searchQuery || !ghostVisible(channelKey)) return;
+        let g = ghosts[channelKey];
+        if (!g) {
+          const card = document.createElement('article');
+          card.className = 'entry-card ghost-card';
+          const meta = document.createElement('div');
+          meta.className = 'entry-meta';
+          const left = document.createElement('div');
+          left.className = 'entry-meta-left';
+          const ts = document.createElement('span');
+          ts.className = 'ts-label';
+          ts.textContent = `[${formatTimeHHMMSS()}]`;
+          const spk = document.createElement('span');
+          spk.className = `speaker-badge ${channelKey}`;
+          spk.textContent = channelKey === 'mic' ? settings.userLabel : settings.remoteLabel;
+          const langEl = document.createElement('span');
+          langEl.className = 'lang-badge';
+          const live = document.createElement('span');
+          live.className = 'ghost-live';
+          live.textContent = '● LIVE';
+          left.append(ts, spk, langEl, live);
+          meta.appendChild(left);
+          const body = document.createElement('div');
+          body.className = 'entry-text';
+          card.append(meta, body);
+          g = { card, body, langEl, timer: null };
+          ghosts[channelKey] = g;
+          dom.emptyState.classList.add('hidden');
+        }
+        g.body.textContent = clean;
+        g.langEl.textContent = (lang || '').toUpperCase();
+        g.langEl.classList.toggle('hidden', !lang);
+        if (g.card.parentNode !== dom.transcriptScroll || g.card.nextSibling) {
+          dom.transcriptScroll.appendChild(g.card);
+        }
+        if (!isUserScrolledUp) dom.transcriptScroll.scrollTop = dom.transcriptScroll.scrollHeight;
+        clearTimeout(g.timer);
+        g.timer = setTimeout(() => clearGhost(channelKey), 15000); // never leave a stale ghost
+      }
+
+      function clearGhost(channelKey) {
+        const g = ghosts[channelKey];
+        if (!g) return;
+        clearTimeout(g.timer);
+        g.card.remove();
+        ghosts[channelKey] = null;
+      }
+
+      function keepGhostsAtBottom() {
+        for (const key of ['remote', 'mic']) {
+          const g = ghosts[key];
+          if (g && g.card.parentNode === dom.transcriptScroll) dom.transcriptScroll.appendChild(g.card);
+        }
+      }
+
+      function removeTranscriptEntry(id) {
+        activeSession.entries = activeSession.entries.filter((e) => e.id !== id);
+        const el = dom.transcriptScroll.querySelector(`[data-id="${id}"]`);
+        if (el) el.remove();
+        updateStats();
+      }
+
       function addTranscriptEntry(entry) {
         activeSession.entries.push(entry);
         dom.emptyState.classList.add('hidden');
         if (entryMatchesFilter(entry)) {
           dom.transcriptScroll.appendChild(createEntryElement(entry));
+          keepGhostsAtBottom();
           if (!isUserScrolledUp) {
             dom.transcriptScroll.scrollTop = dom.transcriptScroll.scrollHeight;
           } else {
@@ -2525,6 +2641,8 @@
           dom.summaryBox.classList.add('hidden');
         }
 
+        clearGhost('remote');
+        clearGhost('mic');
         Array.from(dom.transcriptScroll.children).forEach((child) => {
           if (child.id !== 'emptyState') child.remove();
         });
@@ -2701,10 +2819,13 @@
         syncLiveStripVisibility();
         updateTelemetryBadge();
 
-        // Hot-plug into Browser Speech if live
-        if (isTranscribing && settings.engine === 'browser') {
+        // Hot-plug: restart Browser Speech / pre-load Whisper if the user adds a source mid-call
+        if (isTranscribing && usesBrowserSpeech()) {
           stopBrowserSpeech();
           startBrowserSpeech();
+        }
+        if (isTranscribing && channelUsesWhisper(channelKey)) {
+          loadLocalWhisperModel().catch((err) => showToast('Failed to load Local Whisper: ' + err.message, 'error', 5000));
         }
       }
 
@@ -2725,10 +2846,16 @@
         ch.stream = null;
         ch.rms = 0;
         resetChannelVad(ch);
+        clearGhost(channelKey);
         syncSourceButtons();
         syncLiveStripVisibility();
         updateAudioReactiveDot(channelKey, 0);
         updateTelemetryBadge();
+        // Mic switched off mid-call: Browser Speech must stop listening too
+        if (stopTracks && channelKey === 'mic' && isTranscribing && usesBrowserSpeech()) {
+          stopBrowserSpeech();
+          startBrowserSpeech();
+        }
       }
 
       function syncSourceButtons() {
@@ -2810,7 +2937,7 @@
         const now = Date.now();
         if (now - lastTelemetryAt > 250) { lastTelemetryAt = now; updateTelemetryBadge(); }
 
-        if (!isTranscribing || settings.engine === 'browser') return;
+        if (!isTranscribing || !channelUsesChunkQueue(channelKey)) return;
 
         if (!ch.inSpeech) {
           const combined = concatFloat32([ch.preRoll, pcm16k]);
@@ -2918,7 +3045,10 @@
         const voicedSec = voicedSamples / TARGET_SR;
         const minVoiced = channelKey === 'mic' ? MIN_VOICED_SEC_MIC : MIN_VOICED_SEC_CALL;
         // Blips (a cough, a click, a breath) never reach the model -> no "Thank you." / "you".
-        if (voicedSec < minVoiced || audio.length < MIN_SEGMENT_SAMPLES) return;
+        if (voicedSec < minVoiced || audio.length < MIN_SEGMENT_SAMPLES) {
+          if (!keep && !inferenceQueue.some((j) => j.channelKey === channelKey)) clearGhost(channelKey);
+          return;
+        }
 
         enqueueAudioChunk({
           pcm: audio,
@@ -3013,9 +3143,10 @@
         if (!p) return;
         if (m.type === 'token') {
           // Live words stream into the bottom strip while Whisper is still decoding
-          if (m.text && !isWhisperHallucination(m.text) && !isFillerOnly(m.text)) {
+          if (m.text && !isWhisperHallucination(m.text) && !isFillerOnly(m.text) && !FILLER_SUSPECT_RE.test(m.text)) {
             const label = settings.outputMode === 'en_only' ? 'EN' : String(m.lang || '').toUpperCase();
             updateLiveCaption(p.channelKey, m.text, label, true);
+            if (!p.stale || !p.stale()) setGhost(p.channelKey, m.text, label);
           }
         } else if (m.type === 'result') {
           workerPending.delete(m.id);
@@ -3026,8 +3157,27 @@
         }
       }
 
+      function effectiveWhisperModelId() {
+        const chosen = settings.whisperModel || DEFAULT_WHISPER_MODEL;
+        if (settings.language === 'en' && ENGLISH_ONLY_VARIANTS[chosen]) return ENGLISH_ONLY_VARIANTS[chosen];
+        return chosen;
+      }
+
+      // Which engine handles which channel
+      function channelUsesWhisper(channelKey) {
+        return settings.engine === 'whisper' || (settings.engine === 'hybrid' && channelKey === 'remote');
+      }
+      function channelUsesChunkQueue(channelKey) {
+        if (settings.engine === 'browser') return false;
+        if (settings.engine === 'hybrid') return channelKey === 'remote';
+        return true; // whisper, gemini, groq
+      }
+      function engineUsesWhisper() {
+        return settings.engine === 'whisper' || settings.engine === 'hybrid';
+      }
+
       function loadLocalWhisperModel() {
-        const modelId = settings.whisperModel || DEFAULT_WHISPER_MODEL;
+        const modelId = effectiveWhisperModelId();
         if (whisperReady && whisperLoadedModelId === modelId) return Promise.resolve();
         if (whisperLoadPromise && whisperLoadingModelId === modelId) return whisperLoadPromise;
 
@@ -3049,8 +3199,7 @@
             whisperLoadedModelId = modelId;
             whisperActiveDevice = res.device || 'wasm';
             dom.whisperProgressBox.classList.add('hidden');
-            dom.backendBadgeText.textContent = `Local Whisper (${whisperActiveDevice.toUpperCase()}) • ${modelId.split('/')[1]}`;
-            dom.backendBadge.className = `status-pill ${whisperActiveDevice === 'webgpu' ? 'gpu' : 'active'}`;
+            syncEngineUI();
             showToast(`Local Whisper ready (${whisperActiveDevice.toUpperCase()})!`, 'success');
             processInferenceQueue();
           })
@@ -3080,11 +3229,14 @@
       let interimBusy = false;
       function maybeRunInterim(channelKey) {
         const ch = channels[channelKey];
+        // Previews run only when the worker is idle, so they never delay real chunks.
+        // On slower GPUs they automatically become less frequent.
+        const cooldown = Math.max(INTERIM_MIN_COOLDOWN_MS, Math.round((avgInferMs || 0) * 1.2));
         if (
-          settings.engine !== 'whisper' || !whisperReady || interimBusy || inferenceBusy ||
-          inferenceQueue.length > 0 || avgInferMs === null || avgInferMs > INTERIM_MAX_INFER_MS ||
+          !channelUsesWhisper(channelKey) || !whisperReady || interimBusy || inferenceBusy ||
+          inferenceQueue.length > 0 || whisperLoadedModelId !== effectiveWhisperModelId() ||
           (ch.speechSamples - ch.lastInterimSamples) < INTERIM_MIN_NEW_SAMPLES ||
-          (Date.now() - ch.lastInterimTime) < INTERIM_COOLDOWN_MS
+          (Date.now() - ch.lastInterimTime) < cooldown
         ) return;
 
         ch.lastInterimSamples = ch.speechSamples;
@@ -3093,6 +3245,7 @@
         const windowSlice = full.length > INTERIM_WINDOW_SAMPLES ? full.slice(full.length - INTERIM_WINDOW_SAMPLES) : full;
 
         interimBusy = true;
+        const segmentStart = ch.speechStartTime;
         workerRequest({
           type: 'transcribe',
           audio: windowSlice,
@@ -3101,7 +3254,12 @@
           task: settings.outputMode === 'en_only' ? 'translate' : 'transcribe',
           maxNewTokens: 64,
           stream: true,
-        }, { channelKey, interim: true }, [windowSlice.buffer])
+        }, {
+          channelKey,
+          interim: true,
+          // A preview that finishes after its sentence was already committed must not re-show it
+          stale: () => !ch.inSpeech || ch.speechStartTime !== segmentStart,
+        }, [windowSlice.buffer])
           .catch(() => {})
           .finally(() => { interimBusy = false; });
       }
@@ -3226,15 +3384,19 @@
         const at = (job.timestampDate || new Date()).getTime();
         const norm = normalizeForCompare(text);
 
+        // q.trusted = Browser Speech (Google's recognizer doesn't hallucinate like Whisper)
         const reject =
           !text || !norm ||
-          isWhisperHallucination(text) ||
-          isFillerOnly(text) ||
-          isNoSpeech(q) ||
-          isSuspectShortPhrase(text, job, q) ||
+          (!q.trusted && (
+            isWhisperHallucination(text) ||
+            isFillerOnly(text) ||
+            isNoSpeech(q) ||
+            isSuspectShortPhrase(text, job, q)
+          )) ||
           isRecentDuplicate(channelKey, norm, at) ||
           (channelKey === 'mic' && isEchoOfRemote(norm, at));
 
+        clearGhost(channelKey);
         if (reject) {
           restoreLiveCaption(channelKey);
           return false;
@@ -3250,11 +3412,29 @@
         channels[channelKey].lastCaption = { text, lang: refinedLang };
         updateLiveCaption(channelKey, text, refinedLang, false);
 
-        recentCommits.push({ channelKey, norm, at });
+        const entryId = 'ent_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
+
+        // Call audio leaking through the speakers into the mic arrives on the mic FIRST
+        // (Browser Speech is instant). When the call line lands, remove those mic echoes.
+        if (channelKey === 'remote') {
+          const words = new Set(norm.split(' '));
+          for (const c of recentCommits.slice()) {
+            if (c.channelKey !== 'mic' || Math.abs(at - c.at) > 15000) continue;
+            const micWords = c.norm.split(' ').filter(Boolean);
+            if (micWords.length < 2) continue;
+            const hit = micWords.filter((w) => words.has(w)).length;
+            if (hit / micWords.length >= 0.6) {
+              removeTranscriptEntry(c.id);
+              recentCommits.splice(recentCommits.indexOf(c), 1);
+            }
+          }
+        }
+
+        recentCommits.push({ channelKey, norm, at, id: entryId });
         while (recentCommits.length > 40) recentCommits.shift();
 
         addTranscriptEntry({
-          id: 'ent_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+          id: entryId,
           timestamp: formatTimeHHMMSS(job.timestampDate),
           source: channelKey,
           speaker: channelKey === 'mic' ? settings.userLabel : settings.remoteLabel,
@@ -3269,31 +3449,43 @@
       }
 
       // =====================================================================
-      // ENGINE 2: BROWSER SPEECH API (FREE • INSTANT • CALL + MIC)
+      // ENGINE 2: BROWSER SPEECH API (instant, used for the Mic in Hybrid mode)
+      // Chrome reliably runs ONE recognizer per page, on the microphone. Running two at
+      // once (mic + call track) makes them fight and stall, so we never do that.
       // =====================================================================
+      let browserKeepAliveTimer = null;
+
+      function usesBrowserSpeech() {
+        return settings.engine === 'browser' || settings.engine === 'hybrid';
+      }
+
       function stopBrowserSpeech() {
         clearTimeout(browserWatchdogTimer);
+        clearInterval(browserKeepAliveTimer);
+        browserKeepAliveTimer = null;
         speechRecs.forEach((rec) => {
           rec._manualStop = true;
-          try { rec.stop(); } catch (_) {}
+          try { rec.abort(); } catch (_) {}
         });
         speechRecs = [];
         if (mixedAudioCtx) { try { mixedAudioCtx.close(); } catch (_) {} mixedAudioCtx = null; }
+        clearGhost('mic');
+        if (settings.engine === 'browser') clearGhost('remote');
       }
 
       function startBrowserSpeech() {
         const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
         if (!SpeechRec) {
-          showAlertBanner('Browser Speech API is not supported in this browser. Switch to Local Whisper AI.', true, {
-            label: 'Use Local Whisper AI',
-            onClick: () => { settings.engine = 'whisper'; saveSettings(); syncEngineUI(); hideAlertBanner(); },
-          });
+          showAlertBanner('Browser Speech API is not supported in this browser (use Chrome or Edge). Switched to Local Whisper AI.', true);
+          settings.engine = 'whisper';
+          saveSettings();
+          syncEngineUI();
           return;
         }
 
         stopBrowserSpeech();
         browserGotResult = false;
-        const lang = BROWSER_LANG_MAP[settings.language] || 'en-IN';
+        const lang = BROWSER_LANG_MAP[settings.language] || 'en-US';
         const hasRemote = !!channels.remote.stream;
         const hasMic = !!channels.mic.stream;
         const route = settings.browserRoute || 'auto';
@@ -3302,79 +3494,150 @@
           const rec = new SpeechRec();
           rec.continuous = true;
           rec.interimResults = true;
+          rec.maxAlternatives = 1;
           rec.lang = lang;
           rec._manualStop = false;
+          rec._fatal = false;
+          rec._lastError = '';
+          rec._lastEventAt = Date.now();
+          rec._running = false;
+          const label = lang.split('-')[0].toUpperCase();
+
+          const safeStart = () => {
+            if (rec._manualStop || rec._fatal || !isTranscribing || !usesBrowserSpeech()) return;
+            try {
+              if (track) rec.start(track); else rec.start();
+              rec._running = true;
+              rec._lastEventAt = Date.now();
+            } catch (err) {
+              if (err && err.name === 'InvalidStateError') return; // already running
+              setTimeout(safeStart, 600);
+            }
+          };
+          rec._safeStart = safeStart;
+
+          rec.onstart = () => { rec._running = true; rec._lastEventAt = Date.now(); };
+          rec.onaudiostart = () => { rec._lastEventAt = Date.now(); };
+          rec.onsoundstart = () => { rec._lastEventAt = Date.now(); };
 
           rec.onresult = (e) => {
             browserGotResult = true;
+            rec._lastEventAt = Date.now();
             let interim = '';
             for (let i = e.resultIndex; i < e.results.length; i++) {
               const res = e.results[i];
               const transcript = res[0].transcript.trim();
               if (!transcript) continue;
               if (res.isFinal) {
-                const label = lang.split('-')[0].toUpperCase();
-                updateLiveCaption(channelKey, transcript, label, false);
-                addTranscriptEntry({
-                  id: 'ent_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
-                  timestamp: formatTimeHHMMSS(),
-                  source: channelKey,
-                  speaker: channelKey === 'mic' ? settings.userLabel : settings.remoteLabel,
-                  language: label,
-                  text: transcript,
-                  starred: false,
-                });
+                clearGhost(channelKey);
+                commitTranscript(
+                  { channelKey, timestampDate: rec._utterStart || new Date() },
+                  transcript, label.toLowerCase(), {}, { trusted: true }
+                );
+                rec._utterStart = null;
               } else {
                 interim += (interim ? ' ' : '') + transcript;
               }
             }
             if (interim) {
-              updateLiveCaption(channelKey, interim, lang.split('-')[0].toUpperCase(), true);
+              if (!rec._utterStart) rec._utterStart = new Date();
+              updateLiveCaption(channelKey, interim, label, true);
+              setGhost(channelKey, interim, label);
             }
           };
 
+          rec.onerror = (e) => {
+            rec._lastError = e.error || '';
+            rec._lastEventAt = Date.now();
+            if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
+              rec._fatal = true;
+              showToast('Browser Speech was blocked (mic permission). Allow the mic for this site and press Start again.', 'error', 6000);
+            } else if (e.error === 'language-not-supported') {
+              rec._fatal = true;
+              showToast(`Browser Speech does not support ${lang}. Pick another language.`, 'error', 5000);
+            }
+          };
+
+          // Chrome ends sessions on its own (silence, ~1 min limit, network blips): restart.
           rec.onend = () => {
-            if (!rec._manualStop && isTranscribing && settings.engine === 'browser') {
-              try { track ? rec.start(track) : rec.start(); } catch (_) {}
-            }
+            rec._running = false;
+            if (rec._manualStop || rec._fatal || !isTranscribing || !usesBrowserSpeech()) return;
+            const delay = rec._lastError === 'network' ? 1500 : 120;
+            rec._lastError = '';
+            setTimeout(safeStart, delay);
           };
 
-          try {
-            track ? rec.start(track) : rec.start();
-            speechRecs.push(rec);
-          } catch (err) {
-            console.warn('SpeechRecognition.start(track) failed:', err);
-          }
+          speechRecs.push(rec);
+          safeStart();
         };
 
-        if (route === 'mixed' && hasRemote && hasMic) {
+        if (settings.engine === 'hybrid') {
+          // Hybrid: Browser Speech for YOUR voice only. Call audio goes to Local Whisper.
+          if (hasMic) spawnRec('mic', null);
+        } else if (route === 'mixed' && hasRemote && hasMic) {
           const AudioCtx = window.AudioContext || window.webkitAudioContext;
           mixedAudioCtx = new AudioCtx();
           const dest = mixedAudioCtx.createMediaStreamDestination();
           mixedAudioCtx.createMediaStreamSource(channels.remote.stream).connect(dest);
           mixedAudioCtx.createMediaStreamSource(channels.mic.stream).connect(dest);
           spawnRec('remote', dest.stream.getAudioTracks()[0]);
+        } else if (route === 'remote' && hasRemote) {
+          spawnRec('remote', channels.remote.stream.getAudioTracks()[0]);
         } else {
-          if (hasRemote && route !== 'mic') spawnRec('remote', channels.remote.stream.getAudioTracks()[0]);
-          if (hasMic && route !== 'remote') spawnRec('mic', channels.mic.stream.getAudioTracks()[0]);
-          if (!hasRemote && !hasMic) spawnRec('mic', null);
+          spawnRec('mic', null);
+          if (hasRemote) {
+            showAlertBanner(
+              'Browser Speech can only listen to your Mic. To also transcribe Call / YouTube audio, use Hybrid mode (Mic = instant Browser Speech, Call = Local Whisper).',
+              true,
+              {
+                label: 'Switch to Hybrid',
+                onClick: () => {
+                  const wasLive = isTranscribing;
+                  if (wasLive) stopLiveTranscription({ flush: false });
+                  settings.engine = 'hybrid';
+                  saveSettings();
+                  syncEngineUI();
+                  hideAlertBanner();
+                  if (wasLive) startLiveTranscription();
+                },
+              }
+            );
+          }
         }
 
-        // 12-second watchdog if Chrome doesn't support track-bound SpeechRecognition
-        if (hasRemote) {
+        // Keep-alive: if a recognizer has gone silent while there is clearly sound on
+        // the mic, Chrome has stalled it -> abort, and onend restarts it fresh.
+        browserKeepAliveTimer = setInterval(() => {
+          if (!isTranscribing || !usesBrowserSpeech()) return;
+          const now = Date.now();
+          for (const rec of speechRecs) {
+            if (rec._manualStop || rec._fatal) continue;
+            const micLoud = channels.mic.rms >= channelBaseThreshold('mic');
+            if (!rec._running && now - rec._lastEventAt > 3000) {
+              rec._safeStart();
+            } else if (micLoud && now - rec._lastEventAt > 15000) {
+              rec._lastEventAt = now;
+              try { rec.abort(); } catch (_) {}
+            }
+          }
+        }, 3000);
+
+        // Experimental track-based routes: warn if Chrome gives us nothing
+        if (settings.engine === 'browser' && (route === 'remote' || route === 'mixed') && hasRemote) {
           browserWatchdogTimer = setTimeout(() => {
             if (isTranscribing && settings.engine === 'browser' && !browserGotResult) {
               showAlertBanner(
-                'No words received from Browser Speech on Call Audio after 12s. Switch to Local Whisper AI for guaranteed Call + Mic capture.',
+                'No words from Browser Speech on Call Audio after 12s — this Chrome version does not support it. Use Hybrid mode instead.',
                 true,
                 {
-                  label: 'Switch to Local Whisper AI',
+                  label: 'Switch to Hybrid',
                   onClick: () => {
-                    stopBrowserSpeech();
-                    settings.engine = 'whisper';
+                    stopLiveTranscription({ flush: false });
+                    settings.engine = 'hybrid';
                     saveSettings();
                     syncEngineUI();
                     hideAlertBanner();
+                    startLiveTranscription();
                   },
                 }
               );
@@ -3534,7 +3797,7 @@
       async function processInferenceQueue() {
         if (inferenceBusy || !inferenceQueue.length) return;
 
-        if (settings.engine === 'whisper' && !whisperReady) {
+        if (engineUsesWhisper() && !whisperReady) {
           // Model still loading: chunks wait in the queue, the ready handler resumes us.
           if (!whisperLoadPromise) {
             loadLocalWhisperModel().catch((err) => showToast('Failed to load Local Whisper: ' + err.message, 'error', 5000));
@@ -3549,7 +3812,7 @@
             const job = takeNextJob();
             updateTelemetryBadge();
             try {
-              if (settings.engine === 'whisper') await transcribeWithLocalWhisper(job);
+              if (engineUsesWhisper()) await transcribeWithLocalWhisper(job);
               else if (settings.engine === 'gemini') await transcribeWithGemini(job);
               else if (settings.engine === 'groq') await transcribeWithGroq(job);
             } catch (err) {
@@ -3598,9 +3861,10 @@
           dom.timerDisplay.textContent = formatDuration(recordingSeconds);
         }, 1000);
 
-        if (settings.engine === 'browser') {
-          startBrowserSpeech();
-        } else if (settings.engine === 'whisper') {
+        if (usesBrowserSpeech()) startBrowserSpeech();
+        // Whisper is needed for everything in Whisper mode, and for Call audio in Hybrid mode
+        const needWhisper = settings.engine === 'whisper' || (settings.engine === 'hybrid' && channels.remote.stream);
+        if (needWhisper) {
           try {
             await loadLocalWhisperModel();
           } catch (err) {
@@ -3615,6 +3879,8 @@
         // Don't lose the sentence that was being spoken when Stop was pressed:
         // it is queued and the queue keeps draining in the background.
         if (flush && isTranscribing && settings.engine !== 'browser') flushPendingSpeech();
+        clearGhost('mic');
+        if (settings.engine === 'browser') clearGhost('remote');
         isTranscribing = false;
         clearInterval(timerInterval);
         stopBrowserSpeech();
@@ -3714,15 +3980,16 @@
         dom.outputModeSelect.value = settings.outputMode;
         dom.inlineChunkSelect.value = String(settings.maxChunkSec);
 
-        dom.headerWhisperModelSelect.classList.toggle('hidden', settings.engine !== 'whisper');
+        dom.headerWhisperModelSelect.classList.toggle('hidden', !engineUsesWhisper());
         dom.headerBrowserRouteSelect.classList.toggle('hidden', settings.engine !== 'browser');
         dom.chunkControlWrap.classList.toggle('hidden', settings.engine === 'browser');
 
-        if (settings.engine === 'whisper') {
-          const shortModel = (settings.whisperModel || '').split('/')[1] || 'whisper';
-          dom.backendBadgeText.textContent = whisperLoadedModelId
-            ? `Local Whisper (${whisperActiveDevice.toUpperCase()}) • ${shortModel}`
-            : `Local Whisper • ${shortModel}`;
+        if (engineUsesWhisper()) {
+          const shortModel = effectiveWhisperModelId().split('/')[1] || 'whisper';
+          const dev = whisperLoadedModelId ? ` (${whisperActiveDevice.toUpperCase()})` : '';
+          dom.backendBadgeText.textContent = settings.engine === 'hybrid'
+            ? `Hybrid • Mic: Browser Speech • Call: ${shortModel}${dev}`
+            : `Local Whisper${dev} • ${shortModel}`;
           dom.backendBadge.className = 'status-pill gpu';
         } else if (settings.engine === 'browser') {
           dom.backendBadgeText.textContent = 'Browser Speech • Free Instant';
@@ -3827,7 +4094,7 @@
           whisperLoadedModelId = null;
           saveSettings();
           syncEngineUI();
-          if (isTranscribing && settings.engine === 'whisper') {
+          if (isTranscribing && engineUsesWhisper()) {
             loadLocalWhisperModel().catch((err) => showToast('Failed to load Local Whisper: ' + err.message, 'error', 5000));
             showToast(`Switching to ${settings.whisperModel.split('/')[1]}...`, 'info');
           } else {
@@ -3847,9 +4114,14 @@
         dom.headerLangSelect.addEventListener('change', () => {
           settings.language = dom.headerLangSelect.value;
           saveSettings();
-          if (isTranscribing && settings.engine === 'browser') {
+          syncEngineUI();
+          if (isTranscribing && usesBrowserSpeech()) {
             stopBrowserSpeech();
             startBrowserSpeech();
+          }
+          // English switches small/base to their English-only versions: pre-load it now
+          if (isTranscribing && engineUsesWhisper() && whisperLoadedModelId && whisperLoadedModelId !== effectiveWhisperModelId()) {
+            loadLocalWhisperModel().catch((err) => showToast('Failed to load Local Whisper: ' + err.message, 'error', 5000));
           }
         });
 
